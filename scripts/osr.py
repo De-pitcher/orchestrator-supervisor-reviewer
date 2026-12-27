@@ -226,6 +226,22 @@ def ai(*p):
     return ROOT.joinpath(".ai", *p)
 
 
+def resolve_project_path(raw_path):
+    """Resolve a path relative to ROOT and reject parent traversal or escapes."""
+    text = str(raw_path or "").strip()
+    if not text:
+        return None, None, "path is empty"
+    p = Path(text)
+    if ".." in p.parts:
+        return None, None, "path '%s' escapes the project" % raw_path
+    resolved = p.resolve() if p.is_absolute() else (ROOT / p).resolve()
+    try:
+        rel = resolved.relative_to(ROOT.resolve())
+    except ValueError:
+        return None, None, "path '%s' escapes the project" % raw_path
+    return resolved, rel.as_posix(), None
+
+
 def now():
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
@@ -714,8 +730,10 @@ def parse_plan():
         if v["check"] not in ("auto", "manual"):
             errs.append("PLAN.md: %s needs '- Check: auto' or '- Check: manual'" % r)
         if v["check"] == "manual" and v.get("script"):
-            sp = ROOT / v["script"]
-            if not sp.exists():
+            sp, _, perr = resolve_project_path(v["script"])
+            if perr:
+                errs.append("PLAN.md: %s script invalid: %s" % (r, perr))
+            elif not sp.exists():
                 errs.append("PLAN.md: %s references script '%s' which does not exist" % (r, v["script"]))
     for key, lines in sections.items():
         if "open question" in key or "assumption" in key:
@@ -860,8 +878,10 @@ def validate_card(tid, cfg, plan, strict_files=True):
         errs.append("%s: card is %d lines (max %d); split the task" % (tid, c["_lines"], cfg["task_card_max_lines"]))
     total = c["_lines"]
     for f in c["context_files"]:
-        fp = ROOT / f
-        if not fp.exists():
+        fp, _, perr = resolve_project_path(f)
+        if perr:
+            errs.append("%s: context file invalid: %s" % (tid, perr))
+        elif not fp.exists():
             errs.append("%s: context file '%s' does not exist" % (tid, f))
         else:
             try:
@@ -898,8 +918,8 @@ def validate_card(tid, cfg, plan, strict_files=True):
 def input_hash(card):
     h = hashlib.sha256(card["_text"].encode("utf-8", "replace"))
     for f in sorted(card["context_files"]):
-        fp = ROOT / f
-        if fp.exists():
+        fp, _, perr = resolve_project_path(f)
+        if not perr and fp.exists():
             h.update(fp.read_bytes())
     return h.hexdigest()
 
@@ -1313,9 +1333,9 @@ def require_not_failed_out(cfg, ts, tid):
 
 # ----------------------------------------------------------------------------- review validation
 def evidence_error(path, line, snippet):
-    if ".." in Path(path).parts:
-        return "evidence path '%s' escapes the project" % path
-    fp = ROOT / path
+    fp, _, perr = resolve_project_path(path)
+    if perr:
+        return "evidence %s" % perr
     if not fp.is_file():
         return "evidence file '%s' does not exist" % path
     lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -2120,6 +2140,7 @@ def cmd_start(a):
 
 def cmd_check(a):
     cfg, st, led = ctx()
+    ensure_plan_and_config_approved(st)
     ts = require_active(st, a.task)
     card, errs = validate_card(a.task, cfg, parse_plan()[0])
     r = run_check(cfg, st, a.task, card, load_snap(a.task), walk_tree(cfg))
@@ -2569,13 +2590,11 @@ def cmd_waive(a):
 
 def cmd_fixture_add(a):
     cfg, st, led = ctx()
-    fp = ROOT / a.path
+    fp, rel_path, perr = resolve_project_path(a.path)
+    if perr:
+        die("Fixture %s." % perr)
     if not fp.is_file():
         die("Fixture file '%s' does not exist." % a.path)
-    try:
-        rel_path = fp.relative_to(ROOT).as_posix()
-    except Exception:
-        rel_path = a.path.replace("\\", "/")
     content = fp.read_bytes()
     h = hashlib.sha256(content).hexdigest()
     st.setdefault("fixtures", {})
@@ -2608,18 +2627,16 @@ def cmd_fixture_capture(a):
     if not actual_cmd:
         die("Capture command '%s' is not confirmed. Run: osr confirm-commands or define it in .ai/config.json" % requested)
 
+    fp, rel_path, perr = resolve_project_path(a.path)
+    if perr:
+        die("Fixture destination %s." % perr)
+
     code, text, secs, to = run_cmd(actual_cmd, cfg)
     if code != 0 or to:
         die("Fixture capture command failed (exit %s%s):\n%s" % (code, " TIMEOUT" if to else "", text))
 
-    fp = ROOT / a.path
     fp.parent.mkdir(parents=True, exist_ok=True)
     fp.write_text(text, encoding="utf-8")
-
-    try:
-        rel_path = fp.relative_to(ROOT).as_posix()
-    except Exception:
-        rel_path = a.path.replace("\\", "/")
 
     content = fp.read_bytes()
     h = hashlib.sha256(content).hexdigest()
@@ -3414,8 +3431,8 @@ def cmd_review_pack(a):
             sinfo = plan.seams.get(s, {})
             src = sinfo.get("source", "").strip()
             if src:
-                sp = ROOT / src
-                if sp.is_file():
+                sp, _, perr = resolve_project_path(src)
+                if not perr and sp.is_file():
                     content = sp.read_text(encoding="utf-8", errors="replace")
                     seam_sections.append(f"### {s} (`{src}`)\n```\n{content}\n```\n")
 
@@ -3442,7 +3459,9 @@ def cmd_review_pack(a):
     pack_text = "\n".join(pack_sections) + "\n"
 
     if getattr(a, "out", None):
-        out_p = Path(a.out)
+        out_p, _, perr = resolve_project_path(a.out)
+        if perr:
+            die("Review pack output %s." % perr)
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(pack_text, encoding="utf-8")
 
