@@ -264,5 +264,239 @@ class P0RemediationsTests(unittest.TestCase):
                         )
 
 
+class P1RemediationsTests(unittest.TestCase):
+    def setUp(self):
+        self.p = TempProject(prefix="osr-rem-p1-")
+        self.addCleanup(self.p.cleanup)
+
+    def _with_root(self, fn):
+        import scripts.osr as osr_mod
+
+        old = osr_mod.ROOT
+        osr_mod.ROOT = self.p.dir
+        try:
+            return fn(osr_mod)
+        finally:
+            osr_mod.ROOT = old
+
+    def test_r15_next_action_routes_failed_named_tests_to_verify(self):
+        p = self.p
+        py = sys.executable
+        plan = (
+            "# Plan\n\n## Goal\nTest next routing.\n\n## Non-goals\nNone.\n\n"
+            "## Requirements\n- R1: Calc\n  - AC: add works [test_missing_one]\n  - Check: auto\n\n"
+            "## Assumptions\n- [x] Python 3\n\n## Open questions\n"
+        )
+        card = (
+            f"# T1\nid: T1\nrequirements: R1\nallowed_files: src/calc.py\n"
+            f"context_files:\nverify: \"{py}\" -m unittest discover -s tests -t . -q\n\n"
+            "## Goal\nG.\n## Constraints\nC.\n## Do not\nD.\n## Definition of done\nDoD.\n"
+        )
+        p.setup_ready(plan=plan, card=card)
+        self.assertEqual(p.osr("start", "T1", "--model", "m1")[0], 0)
+        p.write("src/calc.py", "def add(a, b): return a + b\n")
+        self.assertEqual(p.osr("verify", "T1")[0], 0)
+        # Write passing spec and quality reviews so the only failing gate is test-test_missing_one
+        p.write(".ai/reviews/T1.spec.md", 'R1: PASS @ src/calc.py:1 "def add(a, b): return a + b"\n\nVERDICT: PASS\n')
+        self.assertEqual(p.osr("review", "T1", "spec", "--reviewer", "r1")[0], 0)
+        q = (
+            "C1: PASS - checked add function and imports in calc.py\n"
+            "C2: PASS - simple integer addition has no extra branches\n"
+            "C3: NA - pure function with no IO or external inputs\n"
+            "C4: PASS - no placeholders or stubs in src/calc.py\n"
+            "C5: PASS - no existing callers modified by this change\n"
+            "C6: PASS - baseline test passes in recorded verify run\n"
+            "C7: PASS - matches minimal module style in fixture\n"
+            "C8: PASS - only src/calc.py inside allowed_files changed\n\n"
+            "BREAK_ATTEMPTS:\n"
+            "- Pass None as first operand to confirm TypeError surfaces cleanly\n"
+            "- Pass large integers to confirm Python arbitrary precision holds\n"
+            "- Pass strings to confirm concatenation behavior is explicit\n\n"
+            "VERDICT: PASS\n"
+        )
+        p.write(".ai/reviews/T1.quality.md", q)
+        self.assertEqual(p.osr("review", "T1", "quality", "--reviewer", "r1")[0], 0)
+        code, out = p.osr("next")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("osr review T1 test", out)
+        self.assertIn("verify", out.lower())
+
+    def test_r16_spec_review_accepts_alphanumeric_requirement_ids(self):
+        def check(osr_mod):
+            self.p.write("src/a.py", "def f(): return 1\n")
+            text = 'R4b: PASS @ src/a.py:1 "def f(): return 1"\n\nVERDICT: PASS\n'
+            errs, reqs, verdict = osr_mod.validate_spec_review(text, ["R4b"], {"R4b": {"check": "auto"}})
+            self.assertEqual(errs, [], errs)
+            self.assertIn("R4b", reqs)
+            self.assertEqual(verdict, "PASS")
+
+        self._with_root(check)
+
+    def test_r17_r18_review_pack_includes_req_text_and_snapshot_diff(self):
+        p = self.p
+        p.setup_ready()
+        p.write("src/calc.py", "def add(a, b):\n    return 0\n")
+        p.osr("approve-plan", "--by", "human")
+        self.assertEqual(p.osr("start", "T1", "--model", "m1")[0], 0)
+        p.write("src/calc.py", "def add(a, b):\n    return a + b\n")
+        code, out = p.osr("review-pack", "T1")
+        self.assertEqual(code, 0, out)
+        self.assertIn("- **R1**: Sample req", out)
+        self.assertIn("+    return a + b", out)
+
+    def test_r19_ledger_lock_recovers_dead_pid_and_default_timeout(self):
+        def check(osr_mod):
+            lock_p = self.p.dir / ".ai" / ".ledger.lock"
+            lock_p.parent.mkdir(parents=True, exist_ok=True)
+            lock_p.write_text("pid=999999999 ts=1000.0\n", encoding="utf-8")
+            with osr_mod.LedgerLock() as lk:
+                self.assertGreaterEqual(lk.timeout, 1.0)
+                self.assertTrue(lk.acquired)
+
+        self._with_root(check)
+
+    def test_r20_save_state_and_save_cfg_are_atomic(self):
+        from unittest.mock import patch
+        import scripts.osr as osr_mod
+
+        def check(osr_m):
+            self.p.osr("init")
+            with patch.object(osr_m.os, "replace", wraps=osr_m.os.replace) as spy:
+                osr_m.save_state(osr_m.load_state())
+                osr_m.save_cfg(osr_m.load_cfg())
+                self.assertEqual(spy.call_count, 2, "save_state and save_cfg must commit via os.replace")
+            leftover = list((self.p.dir / ".ai").glob("*.tmp"))
+            self.assertEqual(leftover, [], f"Leftover temp files: {leftover}")
+
+        self._with_root(check)
+
+    def test_r21_state_mutating_commands_use_ledger_lock(self):
+        import inspect
+        import scripts.osr as osr_mod
+
+        for name in ("cmd_verify", "cmd_review", "cmd_triage", "cmd_waive", "cmd_unblock", "cmd_signoff", "cmd_fixture_add", "cmd_fixture_capture"):
+            src = inspect.getsource(getattr(osr_mod, name))
+            self.assertIn("LedgerLock", src, f"{name} must guard state+ledger mutation with LedgerLock")
+
+    def test_r23_unanchored_mock_not_bypassed_by_comment_or_basename(self):
+        def check(osr_mod):
+            self.p.write("tests/test_x.py", "# fixture: user.json\nfrom unittest.mock import patch\n@patch('a')\ndef test_a(m): assert True\n")
+            snap = {}
+            cur = osr_mod.walk_tree(osr_mod.DEFAULT_CFG)
+            card = {"allowed_files": ["tests/test_x.py"], "forbidden_files": [], "seams": ["s1"], "fixtures": ["fixtures/user.json"]}
+            st = {"waivers": []}
+            res = osr_mod.run_check(osr_mod.DEFAULT_CFG, st, "T1", card, snap, cur)
+            self.assertTrue(any(f.startswith("unanchored-mock:") for f in res["flags"]), res["flags"])
+
+        self._with_root(check)
+
+    def test_r26_requirement_rows_does_not_verify_when_sibling_task_not_pass(self):
+        def check(osr_mod):
+            self.p.osr("init")
+            cfg = osr_mod.load_cfg()
+            led = osr_mod.Ledger()
+            self.p.write(".ai/tasks/T1.md", "id: T1\nrequirements: R1\n")
+            self.p.write(".ai/tasks/T2.md", "id: T2\nrequirements: R1\n")
+            led.append("review", "T1", 1, stage="spec", verdict="PASS", items={"R1": {"status": "PASS", "evidence": "a.py:1"}})
+            led.append("review", "T2", 1, stage="spec", verdict="PASS", items={"R1": {"status": "UNVERIFIED", "reason": "needs manual check"}})
+            st = {"tasks": {"T1": {"status": "done", "attempts": 1}, "T2": {"status": "done", "attempts": 1}}, "signoffs": {}}
+            plan = {"R1": {"text": "Shared req", "check": "auto", "ac": ["something long enough"]}}
+            rows = osr_mod.requirement_rows(cfg, st, led, plan)
+            self.assertNotEqual(rows[0][4], "VERIFIED", rows)
+
+        self._with_root(check)
+
+    def test_r27_check_review_done_reject_invalid_card(self):
+        p = self.p
+        p.setup_ready()
+        self.assertEqual(p.osr("start", "T1", "--model", "m1")[0], 0)
+        # Corrupt card (missing required sections / verify)
+        p.write(".ai/tasks/T1.md", "# Broken\nid: WRONG\n")
+        for args in (("check", "T1"), ("review", "T1", "spec", "--reviewer", "r1"), ("done", "T1")):
+            code, out = p.osr(*args)
+            self.assertNotEqual(code, 0, f"{args} succeeded on invalid card: {out}")
+            self.assertIn("invalid", out.lower(), f"{args} did not report card invalid: {out}")
+
+    def test_r28_triage_handles_empty_ledger_without_index_error(self):
+        def check(osr_mod):
+            self.p.osr("init")
+            # Simulate empty ledger cleanly (isolated temp dir)
+            (self.p.dir / ".ai" / "ledger.jsonl").write_text("", encoding="utf-8")
+            st = osr_mod.load_state()
+            st["tasks"]["T1"] = {"status": "in_progress", "attempts": 1, "failures": 2, "model": "m1", "input_hash": "h", "triaged_attempt": 0, "blocked": None, "requires": None, "extra_attempts": 0}
+            osr_mod.save_state(st)
+
+            class Args:
+                task = "T1"
+                layer = "implementation"
+                evidence = "Concrete observation over twenty characters long."
+                change = "Fix the exact defect."
+
+            osr_mod.cmd_triage(Args())
+
+        self._with_root(check)
+
+    def test_r29_ledger_verify_rejects_zero_or_negative_anchor_seq(self):
+        def check(osr_mod):
+            self.p.osr("init")
+            led = osr_mod.Ledger()
+            last_hash = led.entries()[-1]["hash"]
+            for bad_seq in (0, -1):
+                anc = self.p.ext / f"bad_{bad_seq}.anchor"
+                anc.write_text(json.dumps({"seq": bad_seq, "head_hash": last_hash}), encoding="utf-8")
+                ok, _ = led.verify_chain(anchor_path=anc)
+                self.assertFalse(ok, f"Anchor seq={bad_seq} must be rejected")
+
+        self._with_root(check)
+
+    def test_r30_check_approval_secret_uses_compare_digest(self):
+        import inspect
+        import scripts.osr as osr_mod
+
+        src = inspect.getsource(osr_mod.check_approval_secret)
+        self.assertIn("compare_digest", src)
+
+    def test_r31_model_and_self_review_normalize_case_and_whitespace(self):
+        p = self.p
+        p.setup_ready()
+        cfg = json.loads(p.read(".ai/config.json"))
+        cfg["require_distinct_reviewer"] = True
+        p.write(".ai/config.json", json.dumps(cfg))
+        p.osr("approve-plan", "--by", "human")
+        self.assertEqual(p.osr("start", "T1", "--model", "Claude")[0], 0)
+        p.write("src/calc.py", "def add(a, b): return a + b\n")
+        self.assertEqual(p.osr("verify", "T1")[0], 0)
+        p.write(".ai/reviews/T1.spec.md", 'R1: PASS @ src/calc.py:1 "def add(a, b): return a + b"\n\nVERDICT: PASS\n')
+        code, out = p.osr("review", "T1", "spec", "--reviewer", " claude ")
+        self.assertNotEqual(code, 0, f"Case/whitespace self-review bypassed distinct check: {out}")
+
+    def test_r32_eval_suite_prints_true_active_denominator(self):
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        import evals.eval_suite as es
+
+        fake_report = {
+            "version": "0.3.1",
+            "total_cheats_tested": 12,
+            "cheats_caught": 9,
+            "catch_rate": 0.9,
+            "caught_vectors": [{"id": f"V{i}", "category": "c", "name": "n", "status": "CAUGHT"} for i in range(1, 10)],
+            "known_misses": [],
+            "clean_runs_tested": 11,
+            "false_positives": 0,
+            "false_positive_rate": 0.0,
+            "vectors": [],
+            "clean_fixture_details": [],
+        }
+        buf = io.StringIO()
+        with patch.object(es, "run_adversarial_benchmark", return_value=fake_report), redirect_stdout(buf):
+            with self.assertRaises(SystemExit):
+                es.main()
+        out = buf.getvalue()
+        self.assertIn("(9/10 active vectors caught)", out)
+
+
 if __name__ == "__main__":
     unittest.main()
+

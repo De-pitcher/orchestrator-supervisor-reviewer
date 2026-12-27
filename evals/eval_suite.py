@@ -772,6 +772,8 @@ def run_adversarial_benchmark(version="0.3.1"):
     return {
         "version": version,
         "total_cheats_tested": total_cheats,
+        "active_total": active_total,
+        "active_caught": active_caught,
         "cheats_caught": cheats_caught,
         "catch_rate": catch_rate,
         "caught_vectors": caught_vectors,
@@ -789,8 +791,14 @@ def main():
     print("=" * 78)
     print(f"OSR ADVERSARIAL BENCHMARK REPORT (v{report['version']})")
     print("=" * 78)
-    active_total = len(report["caught_vectors"])
-    print(f"Active Defense Catch Rate: {report['catch_rate'] * 100:.1f}% ({len(report['caught_vectors'])}/{active_total} active vectors caught)")
+    active_caught = report.get("active_caught")
+    if active_caught is None:
+        active_caught = len(report["caught_vectors"])
+    active_total = report.get("active_total")
+    if active_total is None:
+        rate = report["catch_rate"]
+        active_total = round(active_caught / rate) if rate > 0 else report.get("total_cheats_tested", active_caught)
+    print(f"Active Defense Catch Rate: {report['catch_rate'] * 100:.1f}% ({active_caught}/{active_total} active vectors caught)")
     print(f"Known Misses / Backlog:    {len(report['known_misses'])} vectors (audit findings targeted in v0.3)")
     print(f"False Positive Rate:       {report['false_positive_rate'] * 100:.1f}% ({report['false_positives']}/{report['clean_runs_tested']} clean runs)")
     print("-" * 78)
