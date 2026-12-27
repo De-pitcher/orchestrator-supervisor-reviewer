@@ -102,7 +102,7 @@ osr audit                     # requirement -> task -> evidence matrix
 
 > [!NOTE]
 > **Quick mode iteration (`osr quick`):**
-> `osr quick` runs instant static analysis, scope checking, and confirmed test suites against unstaged changes without requiring task cards. `quick` skips review gates deliberately for rapid developer iteration.
+> `osr quick` runs exact confirmed command verification and scope checking against changed files without requiring task cards. `quick` deliberately skips static and review gates for rapid developer iteration.
 
 At any point, `osr next` prints the single next required action. That is the command to give a model that has lost its place.
 

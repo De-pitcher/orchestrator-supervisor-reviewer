@@ -497,6 +497,195 @@ class P1RemediationsTests(unittest.TestCase):
         self.assertIn("(9/10 active vectors caught)", out)
 
 
+class P2RemediationsTests(unittest.TestCase):
+    def setUp(self):
+        self.p = TempProject(prefix="osr-rem-p2-")
+        self.addCleanup(self.p.cleanup)
+
+    def _with_root(self, fn):
+        import scripts.osr as osr_mod
+
+        old = osr_mod.ROOT
+        osr_mod.ROOT = self.p.dir
+        try:
+            return fn(osr_mod)
+        finally:
+            osr_mod.ROOT = old
+
+    def test_r33_audit_ignores_archived_and_reset_tasks_in_selfrev_and_seam_unverified(self):
+        p = self.p
+        py = sys.executable
+        plan = (
+            "# Plan\n\n## Goal\nTest audit scoping.\n\n## Non-goals\nNone.\n\n"
+            "## Requirements\n- R1: Seam req\n  - AC: valid output in calc\n  - Check: auto\n\n"
+            "## Seams\n| seam id | consumer | provider | authoritative source | how it is checked |\n"
+            "|---|---|---|---|---|\n| s1 | calc | svc | svc/api.py | test |\n\n"
+            "## Assumptions\n- [x] Python 3\n\n## Open questions\n"
+        )
+        p.write("svc/api.py", "def get(): return 1\n")
+        p.write("fixtures/s1.json", "{}\n")
+        card = (
+            f"# T1\nid: T1\nrequirements: R1\nseams: s1\nfixtures: fixtures/s1.json\n"
+            f"negative_tests: test_b\nallowed_files: src/calc.py\ncontext_files: svc/api.py\n"
+            f"verify: \"{py}\" -m unittest discover -s tests -t . -q\n\n"
+            "## Goal\nG.\n## Constraints\nC.\n## Do not\nD.\n## Definition of done\nDoD.\n"
+        )
+        p.setup_ready(plan=plan, card=card)
+        p.osr("fixture-add", "fixtures/s1.json", "--seam", "s1", "--source", "test")
+        # Inject archived self-review on T_OLD and old conformance verify on T1 before reset
+        import scripts.osr as osr_mod
+
+        def seed(osr_m):
+            led = osr_m.Ledger()
+            led.append("review", "T_OLD", 1, stage="spec", verdict="PASS", self_review=True, reviewer="m1", items={})
+            led.append("verify", "T1", 1, ok=True, results=[{"name": "conformance"}])
+            led.append("reset", "T1", None, by="human", reason="reset for test")
+
+        self._with_root(seed)
+        code, out = p.osr("audit", "--check")
+        self.assertNotIn("T_OLD", out, f"Archived task leaked into Self-reviewed: {out}")
+        self.assertIn("Seams with missing conformance", out, f"Pre-reset conformance falsely credited: {out}")
+
+    def test_r34_audit_with_explicit_anchor_ignores_corrupt_in_repo_anchor(self):
+        p = self.p
+        p.setup_ready()
+        ext_anchor = p.ext / "trusted.anchor"
+        self.assertEqual(p.osr("anchor", "--out", str(ext_anchor))[0], 0)
+        # Corrupt the in-repo .osr-anchor (must not mask explicit --anchor check)
+        p.write(".osr-anchor", "{not-json")
+        code, out = p.osr("audit", "--check", "--anchor", str(ext_anchor))
+        self.assertNotIn("ledger integrity check failed", out.lower(), out)
+        self.assertNotIn("LEDGER INTEGRITY FAILURE", out, out)
+
+    def test_r36_readme_matches_quick_behavior(self):
+        readme = (ROOT_DIR / "README.md").read_text(encoding="utf-8")
+        self.assertNotIn("runs instant static analysis, scope checking, and confirmed test suites", readme)
+
+    def test_r37_quick_handles_git_renames_and_quoted_paths(self):
+        p = self.p
+        p.setup_ready()
+        p.write("src/old name.py", "x = 1\n")
+        subprocess.run(["git", "init"], cwd=str(p.dir), capture_output=True, check=True)
+        subprocess.run(["git", "config", "user.email", "t@t.local"], cwd=str(p.dir), capture_output=True, check=True)
+        subprocess.run(["git", "config", "user.name", "t"], cwd=str(p.dir), capture_output=True, check=True)
+        subprocess.run(["git", "add", "."], cwd=str(p.dir), capture_output=True, check=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=str(p.dir), capture_output=True, check=True)
+        subprocess.run(["git", "mv", "src/old name.py", "src/new name.py"], cwd=str(p.dir), capture_output=True, check=True)
+        cmd = f'"{sys.executable}" -m unittest discover -s tests -t . -q'
+        code, out = p.osr("quick", "--verify", cmd, "--allowed", "src/old name.py,src/new name.py")
+        self.assertEqual(code, 0, f"quick failed on renamed quoted path: {out}")
+
+    def test_r38_declared_python_dep_ignores_pyproject_prose_words(self):
+        def check(osr_mod):
+            self.p.write(
+                "pyproject.toml",
+                '[project]\nname = "demo"\nversion = "1.0"\ndescription = "hallucinated_prose_word helper"\ndependencies = ["requests>=2.0"]\n',
+            )
+            self.assertTrue(osr_mod.declared_python_dep("requests"))
+            self.assertFalse(osr_mod.declared_python_dep("description"))
+            self.assertFalse(osr_mod.declared_python_dep("hallucinated_prose_word"))
+
+        self._with_root(check)
+
+    def test_r39_js_check_refs_ignores_comments_and_strings(self):
+        def check(osr_mod):
+            self.p.write("package.json", json.dumps({"dependencies": {}}))
+            self.p.write(
+                "src/app.js",
+                "// import foo from 'not_a_real_pkg'\n/* require('also_fake') */\nconst msg = \"import x from 'ghost_pkg'\";\n",
+            )
+            res = osr_mod.check_refs({"src/app.js": "A"})
+            self.assertEqual(res["unresolved"], [], res["unresolved"])
+
+        self._with_root(check)
+
+    def test_r40_extract_test_identities_preserves_multiword_tick_names(self):
+        import scripts.osr as osr_mod
+
+        text = "  ✓ adds two numbers correctly (5 ms)\n  ✓ adds negative numbers (2 ms)\n"
+        canon, _ = osr_mod.extract_test_identities(text)
+        self.assertIn("adds two numbers correctly", canon)
+        self.assertIn("adds negative numbers", canon)
+
+    def test_r41_vendor_jest_vitest_fixtures_have_checkmarks(self):
+        jest = (ROOT_DIR / "docs" / "vendor" / "runner_outputs" / "jest_output.txt").read_text(encoding="utf-8")
+        vitest = (ROOT_DIR / "docs" / "vendor" / "runner_outputs" / "vitest_output.txt").read_text(encoding="utf-8")
+        self.assertTrue("✓" in jest or "√" in jest, jest)
+        self.assertTrue("✓" in vitest or "√" in vitest, vitest)
+
+    def test_r42_evidence_error_rejects_trivial_short_snippets(self):
+        def check(osr_mod):
+            self.p.write("src/a.py", "def f():\n    return {1: 2}\n")
+            self.assertIsNotNone(osr_mod.evidence_error("src/a.py", 2, "{"))
+
+        self._with_root(check)
+
+    def test_r43_quality_review_seam_citation_allows_quotes_in_snippet(self):
+        def check(osr_mod):
+            self.p.write("svc/api.py", 'return {"user_id": 1}\n')
+            plan = osr_mod.Plan({"R1": {"check": "auto"}}, seams={"s1": {"source": "svc/api.py"}})
+            card = {"seams": ["s1"], "kind": []}
+            text = (
+                "C1: PASS - checked upstream contract in svc/api.py\n"
+                "C2: PASS - checked missing keys and error paths\n"
+                "C3: NA - no external input handling in fixture\n"
+                "C4: PASS - no placeholders or stubs present\n"
+                "C5: PASS - callers unchanged across the repo\n"
+                "C6: PASS - tests assert returned dictionary shape\n"
+                "C7: PASS - naming matches existing module style\n"
+                "C8: PASS - only allowed files were modified\n\n"
+                "## Seams\n"
+                'SEAM s1: @ svc/api.py:1 "return {\\"user_id\\": 1}"\n\n'
+                "BREAK_ATTEMPTS:\n"
+                "- Pass missing user_id field to confirm KeyError handling\n"
+                "- Pass None payload to confirm validation fails explicitly\n"
+                "- Pass non-dict JSON list to confirm type check rejects it\n\n"
+                "VERDICT: PASS\n"
+            )
+            # Also accept unescaped inner double quotes when enclosed in outer quotes
+            text_plain = text.replace('\\"user_id\\"', '"user_id"')
+            errs, _, verdict = osr_mod.validate_quality_review(text_plain, card=card, plan=plan)
+            self.assertEqual(errs, [], errs)
+            self.assertEqual(verdict, "PASS")
+            # Must REJECT when the inner quoted key differs (truncation bypass)
+            self.p.write("svc/api.py", 'return {"other_id": 1}\n')
+            errs_bad, _, _ = osr_mod.validate_quality_review(text_plain, card=card, plan=plan)
+            self.assertTrue(errs_bad, "Seam citation with mismatched inner quoted key must fail")
+
+        self._with_root(check)
+
+    def test_r44_scan_tautological_python_allows_stateful_calls(self):
+        import scripts.osr as osr_mod
+
+        text = "def test_seq():\n    it = iter([1, 2])\n    assert next(it) == next(it)\n"
+        self.assertEqual(osr_mod.scan_tautological_python("tests/test_seq.py", text), [])
+
+    def test_r45_no_tests_does_not_false_positive_on_passing_log_mention(self):
+        import scripts.osr as osr_mod
+
+        text = "test_msg (tests.test_x.T) ... ok  # checks message 'no tests found'\nRan 1 test in 0.001s\nOK\n"
+        self.assertIsNone(osr_mod.NO_TESTS.search(text))
+
+    def test_r46_sync_skill_excludes_egg_info_and_prune_removes_empty_dirs(self):
+        import subprocess as sp
+
+        sync = ROOT_DIR / "scripts" / "sync_skill.py"
+        tgt = self.p.ext / "synced"
+        egg = tgt / "scripts" / "pkg.egg-info"
+        egg.mkdir(parents=True)
+        (egg / "PKG-INFO").write_text("Name: pkg\n", encoding="utf-8")
+        # --check must ignore *.egg-info
+        r_chk = sp.run([sys.executable, str(sync), "--check", "--target", str(tgt)], capture_output=True, text=True, check=False)
+        self.assertNotIn("egg-info", r_chk.stderr + r_chk.stdout)
+        # --prune removes empty dir left behind after deleting an extra file
+        stale_dir = tgt / "scripts" / "stale_sub"
+        stale_dir.mkdir(parents=True)
+        (stale_dir / "junk.txt").write_text("x", encoding="utf-8")
+        r_sync = sp.run([sys.executable, str(sync), "--target", str(tgt), "--prune"], capture_output=True, text=True, check=False)
+        self.assertEqual(r_sync.returncode, 0, r_sync.stderr + r_sync.stdout)
+        self.assertFalse(stale_dir.exists(), f"--prune left empty dir behind: {stale_dir}")
+
+
 if __name__ == "__main__":
     unittest.main()
 

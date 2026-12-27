@@ -110,9 +110,10 @@ SKIP_RE = re.compile(
     r"\bx(it|describe|test)\s*\(|\bt\.Skip\w*\(|@Disabled|@Ignore|\.only\s*\("
 )
 NO_TESTS = re.compile(
-    r"(collected 0 items|no tests ran|no tests found|no test files|ran 0 tests|\b0 tests? (passed|run|found|executed)|"
-    r"no tests to run|tests:\s+0 total|\b0 passing|test suites?:\s*0 total)",
-    re.I,
+    r"(?:^\s*=*\s*(?:collected 0 items|no tests ran|no tests found|no test files|no tests to run)\b"
+    r"|^\s*(?:ran 0 tests|\b0 tests? (?:passed|run|found|executed)|tests:\s+0 total|\b0 passing|test suites?:\s*0 total)\b"
+    r"|\b\d+\s+deselected\b.*\bno tests ran\b)",
+    re.I | re.M,
 )
 TRIVIAL_CMD = re.compile(r"^\s*(echo|true|exit\s+0|:|printf|print)\b", re.I)
 WEAK_VERIFY_PAT = re.compile(
@@ -165,6 +166,9 @@ def scan_tautological_python(path, text):
         except Exception:
             return False
 
+    def has_call(n):
+        return any(isinstance(sub, ast.Call) for sub in ast.walk(n))
+
     for node in ast.walk(tree):
         if isinstance(node, ast.Assert):
             t = node.test
@@ -173,7 +177,7 @@ def scan_tautological_python(path, text):
             elif isinstance(t, ast.Compare):
                 for op, comp in zip(t.ops, t.comparators):
                     if isinstance(op, (ast.Eq, ast.Is)):
-                        if same_node(t.left, comp):
+                        if not has_call(t.left) and not has_call(comp) and same_node(t.left, comp):
                             findings.append((node.lineno, "Python AST: self-comparison assertion"))
                         elif is_const(t.left) and is_const(comp):
                             findings.append((node.lineno, "Python AST: constant comparison assertion"))
@@ -185,7 +189,7 @@ def scan_tautological_python(path, text):
                 name = node.func.id
             if name in ("assertEqual", "assertIs", "assert_equal"):
                 if len(node.args) >= 2:
-                    if same_node(node.args[0], node.args[1]):
+                    if not has_call(node.args[0]) and not has_call(node.args[1]) and same_node(node.args[0], node.args[1]):
                         findings.append((node.lineno, "Python AST: %s self-comparison" % name))
                     elif is_const(node.args[0]) and is_const(node.args[1]):
                         findings.append((node.lineno, "Python AST: %s with constant literals" % name))
@@ -1155,15 +1159,126 @@ def js_resolves(base, spec):
     return any(c.exists() for c in cands)
 
 
+def _extract_dep_name(spec):
+    m = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9_.-]*)", str(spec or ""))
+    return m.group(1).lower().replace("_", "-") if m else ""
+
+
+def _declared_deps_from_pyproject(path):
+    deps = set()
+    raw = path.read_text(encoding="utf-8", errors="replace")
+    try:
+        import tomllib
+        data = tomllib.loads(raw)
+        proj = data.get("project") or {}
+        for item in proj.get("dependencies") or []:
+            deps.add(_extract_dep_name(item))
+        for group in (proj.get("optional-dependencies") or {}).values():
+            for item in group or []:
+                deps.add(_extract_dep_name(item))
+        poetry = ((data.get("tool") or {}).get("poetry") or {})
+        for sec in ("dependencies", "dev-dependencies"):
+            deps.update(k.lower().replace("_", "-") for k in (poetry.get(sec) or {}))
+        for grp in (poetry.get("group") or {}).values():
+            if isinstance(grp, dict):
+                deps.update(k.lower().replace("_", "-") for k in (grp.get("dependencies") or {}))
+        return deps
+    except Exception:
+        pass
+    # Python 3.8-3.10 fallback: parse dependency arrays/tables only, never prose keys
+    for m in re.finditer(r"dependencies\s*=\s*\[(.*?)\]", raw, re.S):
+        for q in re.findall(r"""['"]([^'"]+)['"]""", m.group(1)):
+            deps.add(_extract_dep_name(q))
+    in_poetry_deps = False
+    for ln in raw.splitlines():
+        s = ln.strip()
+        if s.startswith("["):
+            in_poetry_deps = bool(re.match(r"^\[tool\.poetry(?:\.group\.[^.]+)?\.(?:dev-)?dependencies\]$", s))
+            continue
+        if in_poetry_deps and "=" in s and not s.startswith("#"):
+            deps.add(_extract_dep_name(s.split("=", 1)[0]))
+    return deps
+
+
+def _declared_deps_from_requirements(path):
+    deps = set()
+    for ln in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = ln.split("#", 1)[0].strip()
+        if not s or s.startswith("-"):
+            continue
+        deps.add(_extract_dep_name(s))
+    return deps
+
+
+def _declared_deps_from_setup_py(path):
+    deps = set()
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"), filename=str(path))
+    except SyntaxError:
+        return deps
+    for node in ast.walk(tree):
+        if isinstance(node, ast.keyword) and node.arg in ("install_requires", "extras_require"):
+            if isinstance(node.value, (ast.List, ast.Tuple)):
+                for elt in node.value.elts:
+                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                        deps.add(_extract_dep_name(elt.value))
+            elif isinstance(node.value, ast.Dict):
+                for val in node.value.values:
+                    if isinstance(val, (ast.List, ast.Tuple)):
+                        for elt in val.elts:
+                            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                                deps.add(_extract_dep_name(elt.value))
+    return deps
+
+
+def _declared_deps_from_ini(path, sections):
+    deps = set()
+    cur_sec = ""
+    in_block = False
+    for ln in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = ln.strip()
+        if not s or s.startswith(("#", ";")):
+            continue
+        if s.startswith("[") and s.endswith("]"):
+            cur_sec = s[1:-1].strip().lower()
+            in_block = cur_sec in sections
+            continue
+        if cur_sec == "options" and re.match(r"^install_requires\s*=", s, re.I):
+            in_block = True
+            rhs = s.split("=", 1)[1].strip()
+            if rhs:
+                deps.add(_extract_dep_name(rhs))
+            continue
+        if cur_sec == "options" and "=" in s and not ln[:1].isspace():
+            in_block = False
+            continue
+        if in_block:
+            key = s.split("=", 1)[0].strip() if "=" in s and cur_sec in sections else s
+            deps.add(_extract_dep_name(key))
+    return deps
+
+
 def declared_python_dep(top):
     norm = top.lower().replace("_", "-")
-    for name in ("requirements.txt", "requirements-dev.txt", "pyproject.toml", "setup.py", "setup.cfg", "Pipfile"):
+    deps = set()
+    for name in ("requirements.txt", "requirements-dev.txt"):
         p = ROOT / name
         if p.exists():
-            t = p.read_text(encoding="utf-8", errors="replace").lower().replace("_", "-")
-            if re.search(r"(^|[^a-z0-9])%s([^a-z0-9]|$)" % re.escape(norm), t):
-                return True
-    return False
+            deps |= _declared_deps_from_requirements(p)
+    pyproj = ROOT / "pyproject.toml"
+    if pyproj.exists():
+        deps |= _declared_deps_from_pyproject(pyproj)
+    setup_py = ROOT / "setup.py"
+    if setup_py.exists():
+        deps |= _declared_deps_from_setup_py(setup_py)
+    setup_cfg = ROOT / "setup.cfg"
+    if setup_cfg.exists():
+        deps |= _declared_deps_from_ini(setup_cfg, {"options.extras_require"})
+    pipfile = ROOT / "Pipfile"
+    if pipfile.exists():
+        deps |= _declared_deps_from_ini(pipfile, {"packages", "dev-packages"})
+    deps.discard("")
+    return norm in deps
 
 
 def py_resolves(top):
@@ -1229,9 +1344,57 @@ def check_refs(ch):
                 (ROOT / f).exists() and re.search(r'"(paths|baseUrl)"', (ROOT / f).read_text(encoding="utf-8", errors="replace"))
                 for f in ("tsconfig.json", "jsconfig.json")
             )
-            for m in re.finditer(r"""(?:from|import|require\(|import\()\s*['"]([^'"\n]+)['"]""", text):
+            # Mask JS/TS comments and non-import string literals while preserving line numbers
+            def _strip_js_comments_and_strings(src):
+                out = []
+                i, n = 0, len(src)
+                while i < n:
+                    ch = src[i]
+                    nxt = src[i + 1] if i + 1 < n else ""
+                    if ch == "/" and nxt == "/":
+                        while i < n and src[i] != "\n":
+                            out.append(" ")
+                            i += 1
+                        continue
+                    if ch == "/" and nxt == "*":
+                        out.append("  ")
+                        i += 2
+                        while i < n:
+                            if src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                                out.append("  ")
+                                i += 2
+                                break
+                            out.append("\n" if src[i] == "\n" else " ")
+                            i += 1
+                        continue
+                    if ch in ("'", '"', "`"):
+                        # Keep string contents only if immediately preceded by import/from/require(/import(
+                        prefix = "".join(out[-24:])
+                        keep = bool(re.search(r"(?:\bfrom|\bimport|\brequire\s*\(|\bimport\s*\()\s*$", prefix))
+                        q = ch
+                        out.append(ch if keep else " ")
+                        i += 1
+                        while i < n:
+                            c = src[i]
+                            if c == "\\" and i + 1 < n:
+                                out.append(src[i:i + 2] if keep else (" " if src[i] != "\n" else "\n") + " ")
+                                i += 2
+                                continue
+                            if c == q:
+                                out.append(c if keep else " ")
+                                i += 1
+                                break
+                            out.append(c if keep else ("\n" if c == "\n" else " "))
+                            i += 1
+                        continue
+                    out.append(ch)
+                    i += 1
+                return "".join(out)
+
+            js_code = _strip_js_comments_and_strings(text)
+            for m in re.finditer(r"""(?:from|import|require\(|import\()\s*['"]([^'"\n]+)['"]""", js_code):
                 spec = m.group(1)
-                line = text.count("\n", 0, m.start()) + 1
+                line = js_code.count("\n", 0, m.start()) + 1
                 if spec.startswith("."):
                     if not js_resolves(full.parent, spec):
                         unresolved.append("%s:%d: relative import '%s' does not resolve to a file" % (p, line, spec))
@@ -1417,6 +1580,8 @@ def evidence_error(path, line, snippet):
         return "evidence line %d is outside %s (%d lines)" % (line, path, len(lines))
     window = " ".join(lines[max(0, line - 4): line + 3])
     norm = lambda s: re.sub(r"\s+", " ", s).strip()
+    if len(norm(snippet)) < 4:
+        return "evidence snippet '%s' is too short (4+ chars required; quote meaningful code)" % snippet
     if norm(snippet) not in norm(window):
         return "snippet not found within 3 lines of %s:%d (quote the real code)" % (path, line)
     return None
@@ -1505,7 +1670,7 @@ def validate_quality_review(text, card=None, plan=None):
         plan_seams = getattr(plan, "seams", {}) if plan else {}
         cited_seams = {s: [] for s in declared_seams}
         for raw in text.splitlines():
-            m = re.search(r'(?:SEAM\s+)?([a-zA-Z0-9_-]+)\s*:.*?@\s*(\S+?):(\d+)\s+"(.+?)"', raw)
+            m = re.search(r'(?:SEAM\s+)?([a-zA-Z0-9_-]+)\s*:.*?@\s*(\S+?):(\d+)\s+"(.+)"\s*$', raw)
             if m:
                 sid, path, line_no, snippet = m.group(1), m.group(2), int(m.group(3)), m.group(4)
                 if sid in declared_seams:
@@ -1632,8 +1797,8 @@ def extract_test_identities(text):
         add(m.group(1))
     for m in re.finditer(r"^(?:PASSED\s+)(\S+::\S+)\s*$", text, re.M):
         add(m.group(1))
-    for m in re.finditer(r"^[ \t]*(?:✓|√)\s+(\S+)", text, re.M):
-        add(m.group(1))
+    for m in re.finditer(r"^[ \t]*(?:✓|√)\s+(.+?)(?:\s+\(\d+\s*(?:ms|s|tests?)\)(?:\s+\d+\s*m?s)?|\s+\d+\s*m?s)?\s*$", text, re.M):
+        add(m.group(1).strip())
     return sorted(canonical), sorted(aliases - canonical)
 
 
@@ -3318,13 +3483,12 @@ def cmd_coverage(a):
 
 
 def cmd_audit(a):
-    cfg, st, led = ctx()
+    cfg, st, led = ctx(require_chain=False)
     anchor_p = Path(a.anchor).resolve() if getattr(a, "anchor", None) else None
-    if anchor_p is not None or (ROOT / ".osr-anchor").exists():
-        ok, msg = led.verify_chain(anchor_path=anchor_p)
-        if not ok:
-            print("AUDIT: FAIL (ledger integrity check failed: %s)" % msg)
-            sys.exit(1)
+    ok, msg = led.verify_chain(anchor_path=anchor_p)
+    if not ok:
+        print("AUDIT: FAIL (ledger integrity check failed: %s)" % msg)
+        sys.exit(1)
     plan, errs = parse_plan()
     if errs:
         die("Plan invalid:\n  " + "\n  ".join(errs))
@@ -3366,7 +3530,17 @@ def cmd_audit(a):
     if st["waivers"]:
         lines += ["", "## Waivers (decisions to bypass a flag)"]
         lines += ["- %s %s: %s (approved by %s)" % (w["task"], w["flag"], w["reason"], w["approved_by"] or "AI only") for w in st["waivers"]]
-    selfrev = [e for e in led.entries() if e["type"] == "review" and e["data"].get("self_review")]
+    all_entries = led.entries()
+    active_ids = set(ids)
+    latest_reset = {}
+    for e in all_entries:
+        if e.get("type") == "reset" and e.get("task"):
+            latest_reset[e["task"]] = max(latest_reset.get(e["task"], 0), e["seq"])
+    selfrev = [
+        e for e in all_entries
+        if e["type"] == "review" and e["data"].get("self_review")
+        and e.get("task") in active_ids and e["seq"] > latest_reset.get(e.get("task"), 0)
+    ]
     if selfrev:
         lines += ["", "## Self-reviewed (implementer == reviewer)", ", ".join(sorted({e["task"] for e in selfrev}))]
     unchecked = set()
@@ -3380,7 +3554,14 @@ def cmd_audit(a):
     for t in ids:
         c = parse_card(t)
         if c.get("fixtures"):
-            conf_entries = [e for e in led.entries() if e.get("task") == t and e.get("type") == "verify" and e.get("data", {}).get("ok")]
+            cur_attempt = task_state(st, t)["attempts"]
+            conf_entries = [
+                e for e in all_entries
+                if e.get("task") == t and e.get("type") == "verify"
+                and e.get("data", {}).get("ok")
+                and e["seq"] > latest_reset.get(t, 0)
+                and (cur_attempt == 0 or e.get("attempt") == cur_attempt)
+            ]
             has_conf = False
             for ve in conf_entries:
                 for res in ve.get("data", {}).get("results", []):
@@ -3601,16 +3782,23 @@ def cmd_quick(a):
         die("Quick verify needs a non-empty command.", code=EXIT_USER_ERR)
     if a.allowed:
         allowed_pats = [pt.strip() for pt in a.allowed.split(",") if pt.strip()]
-        res = subprocess.run(["git", "status", "--porcelain"], capture_output=True, text=True, cwd=str(ROOT))
+        res = subprocess.run(["git", "status", "--porcelain=v1", "-z", "-uall"], capture_output=True, cwd=str(ROOT))
         if res.returncode == 0:
             changed = []
-            for line in res.stdout.splitlines():
-                parts = line.strip().split(maxsplit=1)
-                if len(parts) == 2:
-                    changed.append(parts[1].replace("\\", "/").strip('"\''))
+            tokens = [t.decode("utf-8", "replace") for t in res.stdout.split(b"\0") if t]
+            idx = 0
+            while idx < len(tokens):
+                entry = tokens[idx]
+                idx += 1
+                if len(entry) < 4:
+                    continue
+                xy, path = entry[:2], entry[3:].replace("\\", "/")
+                changed.append(path)
+                if ("R" in xy or "C" in xy) and idx < len(tokens):
+                    changed.append(tokens[idx].replace("\\", "/"))
+                    idx += 1
         else:
-            cur = walk_tree(cfg)
-            changed = [f for f in cur.keys() if not f.startswith(".ai/")]
+            die("osr quick --allowed requires a Git repository (git status failed).", code=EXIT_USER_ERR)
 
         for f in changed:
             if not matches(f, allowed_pats):
