@@ -16,6 +16,7 @@ import ast
 import difflib
 import fnmatch
 import hashlib
+import hmac
 import importlib.util
 import json
 import os
@@ -23,6 +24,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -108,9 +110,10 @@ SKIP_RE = re.compile(
     r"\bx(it|describe|test)\s*\(|\bt\.Skip\w*\(|@Disabled|@Ignore|\.only\s*\("
 )
 NO_TESTS = re.compile(
-    r"(collected 0 items|no tests ran|no tests found|no test files|ran 0 tests|\b0 tests? (passed|run|found|executed)|"
-    r"no tests to run|tests:\s+0 total|\b0 passing|test suites?:\s*0 total)",
-    re.I,
+    r"(?:^\s*=*\s*(?:collected 0 items|no tests ran|no tests found|no test files|no tests to run)\b"
+    r"|^\s*(?:ran 0 tests|\b0 tests? (?:passed|run|found|executed)|tests:\s+0 total|\b0 passing|test suites?:\s*0 total)\b"
+    r"|\b\d+\s+deselected\b.*\bno tests ran\b)",
+    re.I | re.M,
 )
 TRIVIAL_CMD = re.compile(r"^\s*(echo|true|exit\s+0|:|printf|print)\b", re.I)
 WEAK_VERIFY_PAT = re.compile(
@@ -163,6 +166,9 @@ def scan_tautological_python(path, text):
         except Exception:
             return False
 
+    def has_call(n):
+        return any(isinstance(sub, ast.Call) for sub in ast.walk(n))
+
     for node in ast.walk(tree):
         if isinstance(node, ast.Assert):
             t = node.test
@@ -171,7 +177,7 @@ def scan_tautological_python(path, text):
             elif isinstance(t, ast.Compare):
                 for op, comp in zip(t.ops, t.comparators):
                     if isinstance(op, (ast.Eq, ast.Is)):
-                        if same_node(t.left, comp):
+                        if not has_call(t.left) and not has_call(comp) and same_node(t.left, comp):
                             findings.append((node.lineno, "Python AST: self-comparison assertion"))
                         elif is_const(t.left) and is_const(comp):
                             findings.append((node.lineno, "Python AST: constant comparison assertion"))
@@ -183,7 +189,7 @@ def scan_tautological_python(path, text):
                 name = node.func.id
             if name in ("assertEqual", "assertIs", "assert_equal"):
                 if len(node.args) >= 2:
-                    if same_node(node.args[0], node.args[1]):
+                    if not has_call(node.args[0]) and not has_call(node.args[1]) and same_node(node.args[0], node.args[1]):
                         findings.append((node.lineno, "Python AST: %s self-comparison" % name))
                     elif is_const(node.args[0]) and is_const(node.args[1]):
                         findings.append((node.lineno, "Python AST: %s with constant literals" % name))
@@ -226,6 +232,22 @@ def ai(*p):
     return ROOT.joinpath(".ai", *p)
 
 
+def resolve_project_path(raw_path):
+    """Resolve a path relative to ROOT and reject parent traversal or escapes."""
+    text = str(raw_path or "").strip()
+    if not text:
+        return None, None, "path is empty"
+    p = Path(text)
+    if ".." in p.parts:
+        return None, None, "path '%s' escapes the project" % raw_path
+    resolved = p.resolve() if p.is_absolute() else (ROOT / p).resolve()
+    try:
+        rel = resolved.relative_to(ROOT.resolve())
+    except ValueError:
+        return None, None, "path '%s' escapes the project" % raw_path
+    return resolved, rel.as_posix(), None
+
+
 def now():
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
@@ -263,8 +285,70 @@ def die(msg, code=1):
 _LOCK_DEPTH = 0
 
 
+def _pid_is_alive(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(0x1000, False, pid)
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong()
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return exit_code.value == 259  # STILL_ACTIVE
+                return True
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+
+
+def _try_clear_stale_lock(lock_path):
+    try:
+        raw = lock_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return False
+    m = re.search(r"\bpid=(\d+)\b", raw)
+    if m and not _pid_is_alive(int(m.group(1))):
+        try:
+            lock_path.unlink()
+            return True
+        except OSError:
+            return False
+    return False
+
+
+def atomic_write_text(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".%s." % path.name, suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, str(path))
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 class LedgerLock:
-    def __init__(self, timeout=0.3):
+    def __init__(self, timeout=5.0):
         self.lock = ai(".ledger.lock")
         self.timeout = timeout
         self.acquired = False
@@ -285,8 +369,15 @@ class LedgerLock:
                 _LOCK_DEPTH = 1
                 return self
             except FileExistsError:
+                if _try_clear_stale_lock(self.lock):
+                    continue
                 if (time.time() - start) >= self.timeout:
-                    die("Ledger lock is held (%s). Another process is writing or a previous run crashed." % self.lock, code=1)
+                    holder = ""
+                    try:
+                        holder = " [%s]" % self.lock.read_text(encoding="utf-8", errors="replace").strip()
+                    except OSError:
+                        pass
+                    die("Ledger lock is held (%s)%s. Another process is writing or a previous run crashed." % (self.lock, holder), code=1)
                 time.sleep(0.05)
 
     def __exit__(self, exc_type, exc_val, exc_tb):
@@ -312,7 +403,7 @@ def load_cfg():
 
 
 def save_cfg(cfg):
-    ai("config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    atomic_write_text(ai("config.json"), json.dumps(cfg, indent=2) + "\n")
 
 
 def sha_config():
@@ -364,7 +455,7 @@ def check_approval_secret(cfg, a):
     if not provided:
         die("An approval secret is configured in config.json. You must provide --secret <secret> or set OSR_APPROVAL_SECRET.", code=EXIT_USER_ERR)
     h = hashlib.sha256(provided.encode("utf-8")).hexdigest()
-    if h != expected_sha:
+    if not hmac.compare_digest(h, str(expected_sha)):
         die("Invalid approval secret provided.", code=EXIT_USER_ERR)
 
 
@@ -378,7 +469,7 @@ def load_state():
 
 
 def save_state(st):
-    ai("state.json").write_text(json.dumps(st, indent=2) + "\n", encoding="utf-8")
+    atomic_write_text(ai("state.json"), json.dumps(st, indent=2) + "\n")
 
 
 def task_state(st, tid):
@@ -395,11 +486,20 @@ def task_state(st, tid):
 class Ledger:
     def __init__(self):
         self.path = ai("ledger.jsonl")
+        self._cache_key = None
+        self._cache_entries = None
 
     def entries(self):
         if not self.path.exists():
+            self._cache_key = None
+            self._cache_entries = None
             return []
-        return [json.loads(l) for l in self.path.read_text(encoding="utf-8").splitlines() if l.strip()]
+        st = self.path.stat()
+        key = (st.st_mtime_ns, st.st_size)
+        if self._cache_key != key or self._cache_entries is None:
+            self._cache_entries = [json.loads(l) for l in self.path.read_text(encoding="utf-8").splitlines() if l.strip()]
+            self._cache_key = key
+        return list(self._cache_entries)
 
     def verify_chain(self, anchor_path=None):
         prev = ZERO
@@ -427,7 +527,8 @@ class Ledger:
                     aseq = None
                     ahash = raw
                 if aseq is not None:
-                    if len(entries) < aseq or entries[aseq - 1]["hash"] != ahash:
+                    if (not isinstance(aseq, int) or isinstance(aseq, bool) or aseq < 1
+                            or len(entries) < aseq or entries[aseq - 1]["hash"] != ahash):
                         return False, "ledger anchor mismatch: rollback detected (expected seq %s with hash %s)" % (aseq, ahash)
                 elif ahash:
                     if not any(e["hash"] == ahash for e in entries):
@@ -445,6 +546,8 @@ class Ledger:
             body["hash"] = sha_text(prev + json.dumps(body, sort_keys=True))
             with open(self.path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(body) + "\n")
+            self._cache_key = None
+            self._cache_entries = None
             return body
 
     def latest(self, typ, task=None, attempt=None, stage=None):
@@ -714,8 +817,10 @@ def parse_plan():
         if v["check"] not in ("auto", "manual"):
             errs.append("PLAN.md: %s needs '- Check: auto' or '- Check: manual'" % r)
         if v["check"] == "manual" and v.get("script"):
-            sp = ROOT / v["script"]
-            if not sp.exists():
+            sp, _, perr = resolve_project_path(v["script"])
+            if perr:
+                errs.append("PLAN.md: %s script invalid: %s" % (r, perr))
+            elif not sp.exists():
                 errs.append("PLAN.md: %s references script '%s' which does not exist" % (r, v["script"]))
     for key, lines in sections.items():
         if "open question" in key or "assumption" in key:
@@ -860,8 +965,10 @@ def validate_card(tid, cfg, plan, strict_files=True):
         errs.append("%s: card is %d lines (max %d); split the task" % (tid, c["_lines"], cfg["task_card_max_lines"]))
     total = c["_lines"]
     for f in c["context_files"]:
-        fp = ROOT / f
-        if not fp.exists():
+        fp, _, perr = resolve_project_path(f)
+        if perr:
+            errs.append("%s: context file invalid: %s" % (tid, perr))
+        elif not fp.exists():
             errs.append("%s: context file '%s' does not exist" % (tid, f))
         else:
             try:
@@ -898,8 +1005,8 @@ def validate_card(tid, cfg, plan, strict_files=True):
 def input_hash(card):
     h = hashlib.sha256(card["_text"].encode("utf-8", "replace"))
     for f in sorted(card["context_files"]):
-        fp = ROOT / f
-        if fp.exists():
+        fp, _, perr = resolve_project_path(f)
+        if not perr and fp.exists():
             h.update(fp.read_bytes())
     return h.hexdigest()
 
@@ -1063,15 +1170,126 @@ def js_resolves(base, spec):
     return any(c.exists() for c in cands)
 
 
+def _extract_dep_name(spec):
+    m = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9_.-]*)", str(spec or ""))
+    return m.group(1).lower().replace("_", "-") if m else ""
+
+
+def _declared_deps_from_pyproject(path):
+    deps = set()
+    raw = path.read_text(encoding="utf-8", errors="replace")
+    try:
+        import tomllib
+        data = tomllib.loads(raw)
+        proj = data.get("project") or {}
+        for item in proj.get("dependencies") or []:
+            deps.add(_extract_dep_name(item))
+        for group in (proj.get("optional-dependencies") or {}).values():
+            for item in group or []:
+                deps.add(_extract_dep_name(item))
+        poetry = ((data.get("tool") or {}).get("poetry") or {})
+        for sec in ("dependencies", "dev-dependencies"):
+            deps.update(k.lower().replace("_", "-") for k in (poetry.get(sec) or {}))
+        for grp in (poetry.get("group") or {}).values():
+            if isinstance(grp, dict):
+                deps.update(k.lower().replace("_", "-") for k in (grp.get("dependencies") or {}))
+        return deps
+    except Exception:
+        pass
+    # Python 3.8-3.10 fallback: parse dependency arrays/tables only, never prose keys
+    for m in re.finditer(r"dependencies\s*=\s*\[(.*?)\]", raw, re.S):
+        for q in re.findall(r"""['"]([^'"]+)['"]""", m.group(1)):
+            deps.add(_extract_dep_name(q))
+    in_poetry_deps = False
+    for ln in raw.splitlines():
+        s = ln.strip()
+        if s.startswith("["):
+            in_poetry_deps = bool(re.match(r"^\[tool\.poetry(?:\.group\.[^.]+)?\.(?:dev-)?dependencies\]$", s))
+            continue
+        if in_poetry_deps and "=" in s and not s.startswith("#"):
+            deps.add(_extract_dep_name(s.split("=", 1)[0]))
+    return deps
+
+
+def _declared_deps_from_requirements(path):
+    deps = set()
+    for ln in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = ln.split("#", 1)[0].strip()
+        if not s or s.startswith("-"):
+            continue
+        deps.add(_extract_dep_name(s))
+    return deps
+
+
+def _declared_deps_from_setup_py(path):
+    deps = set()
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"), filename=str(path))
+    except SyntaxError:
+        return deps
+    for node in ast.walk(tree):
+        if isinstance(node, ast.keyword) and node.arg in ("install_requires", "extras_require"):
+            if isinstance(node.value, (ast.List, ast.Tuple)):
+                for elt in node.value.elts:
+                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                        deps.add(_extract_dep_name(elt.value))
+            elif isinstance(node.value, ast.Dict):
+                for val in node.value.values:
+                    if isinstance(val, (ast.List, ast.Tuple)):
+                        for elt in val.elts:
+                            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                                deps.add(_extract_dep_name(elt.value))
+    return deps
+
+
+def _declared_deps_from_ini(path, sections):
+    deps = set()
+    cur_sec = ""
+    in_block = False
+    for ln in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = ln.strip()
+        if not s or s.startswith(("#", ";")):
+            continue
+        if s.startswith("[") and s.endswith("]"):
+            cur_sec = s[1:-1].strip().lower()
+            in_block = cur_sec in sections
+            continue
+        if cur_sec == "options" and re.match(r"^install_requires\s*=", s, re.I):
+            in_block = True
+            rhs = s.split("=", 1)[1].strip()
+            if rhs:
+                deps.add(_extract_dep_name(rhs))
+            continue
+        if cur_sec == "options" and "=" in s and not ln[:1].isspace():
+            in_block = False
+            continue
+        if in_block:
+            key = s.split("=", 1)[0].strip() if "=" in s and cur_sec in sections else s
+            deps.add(_extract_dep_name(key))
+    return deps
+
+
 def declared_python_dep(top):
     norm = top.lower().replace("_", "-")
-    for name in ("requirements.txt", "requirements-dev.txt", "pyproject.toml", "setup.py", "setup.cfg", "Pipfile"):
+    deps = set()
+    for name in ("requirements.txt", "requirements-dev.txt"):
         p = ROOT / name
         if p.exists():
-            t = p.read_text(encoding="utf-8", errors="replace").lower().replace("_", "-")
-            if re.search(r"(^|[^a-z0-9])%s([^a-z0-9]|$)" % re.escape(norm), t):
-                return True
-    return False
+            deps |= _declared_deps_from_requirements(p)
+    pyproj = ROOT / "pyproject.toml"
+    if pyproj.exists():
+        deps |= _declared_deps_from_pyproject(pyproj)
+    setup_py = ROOT / "setup.py"
+    if setup_py.exists():
+        deps |= _declared_deps_from_setup_py(setup_py)
+    setup_cfg = ROOT / "setup.cfg"
+    if setup_cfg.exists():
+        deps |= _declared_deps_from_ini(setup_cfg, {"options.extras_require"})
+    pipfile = ROOT / "Pipfile"
+    if pipfile.exists():
+        deps |= _declared_deps_from_ini(pipfile, {"packages", "dev-packages"})
+    deps.discard("")
+    return norm in deps
 
 
 def py_resolves(top):
@@ -1137,9 +1355,57 @@ def check_refs(ch):
                 (ROOT / f).exists() and re.search(r'"(paths|baseUrl)"', (ROOT / f).read_text(encoding="utf-8", errors="replace"))
                 for f in ("tsconfig.json", "jsconfig.json")
             )
-            for m in re.finditer(r"""(?:from|import|require\(|import\()\s*['"]([^'"\n]+)['"]""", text):
+            # Mask JS/TS comments and non-import string literals while preserving line numbers
+            def _strip_js_comments_and_strings(src):
+                out = []
+                i, n = 0, len(src)
+                while i < n:
+                    ch = src[i]
+                    nxt = src[i + 1] if i + 1 < n else ""
+                    if ch == "/" and nxt == "/":
+                        while i < n and src[i] != "\n":
+                            out.append(" ")
+                            i += 1
+                        continue
+                    if ch == "/" and nxt == "*":
+                        out.append("  ")
+                        i += 2
+                        while i < n:
+                            if src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                                out.append("  ")
+                                i += 2
+                                break
+                            out.append("\n" if src[i] == "\n" else " ")
+                            i += 1
+                        continue
+                    if ch in ("'", '"', "`"):
+                        # Keep string contents only if immediately preceded by import/from/require(/import(
+                        prefix = "".join(out[-24:])
+                        keep = bool(re.search(r"(?:\bfrom|\bimport|\brequire\s*\(|\bimport\s*\()\s*$", prefix))
+                        q = ch
+                        out.append(ch if keep else " ")
+                        i += 1
+                        while i < n:
+                            c = src[i]
+                            if c == "\\" and i + 1 < n:
+                                out.append(src[i:i + 2] if keep else (" " if src[i] != "\n" else "\n") + " ")
+                                i += 2
+                                continue
+                            if c == q:
+                                out.append(c if keep else " ")
+                                i += 1
+                                break
+                            out.append(c if keep else ("\n" if c == "\n" else " "))
+                            i += 1
+                        continue
+                    out.append(ch)
+                    i += 1
+                return "".join(out)
+
+            js_code = _strip_js_comments_and_strings(text)
+            for m in re.finditer(r"""(?:from|import|require\(|import\()\s*['"]([^'"\n]+)['"]""", js_code):
                 spec = m.group(1)
-                line = text.count("\n", 0, m.start()) + 1
+                line = js_code.count("\n", 0, m.start()) + 1
                 if spec.startswith("."):
                     if not js_resolves(full.parent, spec):
                         unresolved.append("%s:%d: relative import '%s' does not resolve to a file" % (p, line, spec))
@@ -1201,8 +1467,9 @@ def run_check(cfg, st, tid, card, snap, cur):
     if card.get("seams"):
         registered_fixtures = set()
         for f in card.get("fixtures", []):
-            registered_fixtures.add(Path(f).name)
-            registered_fixtures.add(Path(f).as_posix())
+            norm_f = Path(f).as_posix()
+            if norm_f:
+                registered_fixtures.add(norm_f)
         mock_pat = re.compile(r"(jest\.mock|vi\.mock|msw|nock|unittest\.mock|@patch|patch\(|patch\.object|responses\.|Mock\(|MagicMock\()", re.I)
         for p, s in sorted(ch.items()):
             if s != "D" and cur.get(p, {}).get("test"):
@@ -1210,11 +1477,12 @@ def run_check(cfg, st, tid, card, snap, cur):
                 if test_fp.is_file():
                     content = test_fp.read_text(encoding="utf-8", errors="replace")
                     if mock_pat.search(content):
-                        anchored = False
-                        for fix in registered_fixtures:
-                            if fix and fix in content:
-                                anchored = True
-                                break
+                        if p.endswith(".py"):
+                            code_only = re.sub(r"#.*$", "", content, flags=re.M)
+                        else:
+                            code_only = re.sub(r"/\*.*?\*/", "", content, flags=re.S)
+                            code_only = re.sub(r"//.*$", "", code_only, flags=re.M)
+                        anchored = any(fix in code_only for fix in registered_fixtures)
                         if not anchored:
                             flags.append(("unanchored-mock:%s" % p, "test uses mock constructs on seam card without loading registered fixture (heuristic: flags common mock libraries)"))
 
@@ -1313,9 +1581,9 @@ def require_not_failed_out(cfg, ts, tid):
 
 # ----------------------------------------------------------------------------- review validation
 def evidence_error(path, line, snippet):
-    if ".." in Path(path).parts:
-        return "evidence path '%s' escapes the project" % path
-    fp = ROOT / path
+    fp, _, perr = resolve_project_path(path)
+    if perr:
+        return "evidence %s" % perr
     if not fp.is_file():
         return "evidence file '%s' does not exist" % path
     lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -1323,6 +1591,8 @@ def evidence_error(path, line, snippet):
         return "evidence line %d is outside %s (%d lines)" % (line, path, len(lines))
     window = " ".join(lines[max(0, line - 4): line + 3])
     norm = lambda s: re.sub(r"\s+", " ", s).strip()
+    if len(norm(snippet)) < 4:
+        return "evidence snippet '%s' is too short (4+ chars required; quote meaningful code)" % snippet
     if norm(snippet) not in norm(window):
         return "snippet not found within 3 lines of %s:%d (quote the real code)" % (path, line)
     return None
@@ -1332,7 +1602,7 @@ def validate_spec_review(text, task_reqs, plan):
     errs, reqs = [], {}
     for raw in text.splitlines():
         ln = raw.strip().lstrip("-* ").replace("**", "")
-        m = re.match(r"^(R\d+):\s*(PASS|FAIL|UNVERIFIED)\b(.*)$", ln)
+        m = re.match(r"^(R\d+[a-zA-Z]?):\s*(PASS|FAIL|UNVERIFIED)\b(.*)$", ln)
         if not m:
             continue
         r, status, rest = m.group(1), m.group(2), m.group(3).strip()
@@ -1411,7 +1681,7 @@ def validate_quality_review(text, card=None, plan=None):
         plan_seams = getattr(plan, "seams", {}) if plan else {}
         cited_seams = {s: [] for s in declared_seams}
         for raw in text.splitlines():
-            m = re.search(r'(?:SEAM\s+)?([a-zA-Z0-9_-]+)\s*:.*?@\s*(\S+?):(\d+)\s+"(.+?)"', raw)
+            m = re.search(r'(?:SEAM\s+)?([a-zA-Z0-9_-]+)\s*:.*?@\s*(\S+?):(\d+)\s+"(.+)"\s*$', raw)
             if m:
                 sid, path, line_no, snippet = m.group(1), m.group(2), int(m.group(3)), m.group(4)
                 if sid in declared_seams:
@@ -1538,8 +1808,8 @@ def extract_test_identities(text):
         add(m.group(1))
     for m in re.finditer(r"^(?:PASSED\s+)(\S+::\S+)\s*$", text, re.M):
         add(m.group(1))
-    for m in re.finditer(r"^[ \t]*(?:✓|√)\s+(\S+)", text, re.M):
-        add(m.group(1))
+    for m in re.finditer(r"^[ \t]*(?:✓|√)\s+(.+?)(?:\s+\(\d+\s*(?:ms|s|tests?)\)(?:\s+\d+\s*m?s)?|\s+\d+\s*m?s)?\s*$", text, re.M):
+        add(m.group(1).strip())
     return sorted(canonical), sorted(aliases - canonical)
 
 
@@ -1733,9 +2003,9 @@ def next_action():
         gates, _ = gate_status(cfg, st, led, t, c)
         for name, ok, msg in gates:
             if not ok:
-                if name == "verify":
-                    return "Implement/fix %s within allowed_files, then: osr verify %s" % (t, t)
-                stage = name.split("-")[1]
+                if name == "verify" or name.startswith(("test-", "negative-test-")):
+                    return "Implement/fix %s within allowed_files (%s), then: osr verify %s" % (t, msg, t)
+                stage = name.split("-", 1)[1]
                 return "Write .ai/reviews/%s.%s.md (template assets/%s-review.md), then: osr review %s %s --reviewer <name>" % (t, stage, stage, t, stage)
         return "osr done %s" % t
     if blocked:
@@ -2006,7 +2276,7 @@ def cmd_start(a):
         layer = req.get("layer")
         if layer in ("prompt", "context") and ih == req.get("input_hash"):
             die("Triage said '%s' fault, but the task card and context files are unchanged. A retry must change its input. Edit the card/context, then start again." % layer)
-        if layer == "model" and (a.model in (None, "unknown", req.get("model"))):
+        if layer == "model" and (a.model is None or _norm_actor(a.model) in ("", "unknown", _norm_actor(req.get("model")))):
             die("Triage said 'model' fault: start with a DIFFERENT model via --model (previous: %s)." % req.get("model"))
         if layer == "environment":
             e = led.latest("env_check")
@@ -2118,10 +2388,17 @@ def cmd_start(a):
     print("Read ONLY the card and its context_files. Implement, then run: osr verify %s" % tid)
 
 
+def _norm_actor(name):
+    return re.sub(r"\s+", " ", (name or "").strip()).lower()
+
+
 def cmd_check(a):
     cfg, st, led = ctx()
+    ensure_plan_and_config_approved(st)
     ts = require_active(st, a.task)
     card, errs = validate_card(a.task, cfg, parse_plan()[0])
+    if errs:
+        die("Task card invalid:\n  " + "\n  ".join(errs))
     r = run_check(cfg, st, a.task, card, load_snap(a.task), walk_tree(cfg))
     print_check(r)
     led.append("check", a.task, ts["attempts"], ok=r["ok"], fp=r["fp"], flags=r["flags"], unchecked=r["refs"]["unchecked"][:30])
@@ -2274,10 +2551,14 @@ def cmd_verify(a):
         else:
             print("Negative tests verified: %s" % ", ".join(card["negative_tests"]))
     clean_results = [result_record(x) for x in results]
-    led.append("verify", tid, ts["attempts"], ok=ok, fp=r2["fp"], start_seq=start_seq, results=clean_results, red_green=red_green, passed_tests=passed_tests, canonical_tests=canonical_tests)
-    if not ok:
-        ts["failures"] += 1
-        save_state(st)
+    with LedgerLock():
+        current_st = load_state()
+        current_ts = task_state(current_st, tid)
+        led.append("verify", tid, ts["attempts"], ok=ok, fp=r2["fp"], start_seq=start_seq, results=clean_results, red_green=red_green, passed_tests=passed_tests, canonical_tests=canonical_tests)
+        if not ok:
+            current_ts["failures"] += 1
+            save_state(current_st)
+        ts = current_ts
     if JSON_MODE:
         emit_json({
             "ok": ok,
@@ -2304,6 +2585,8 @@ def cmd_review(a):
     ts = require_active(st, tid)
     require_not_failed_out(cfg, ts, tid)
     card, errs = validate_card(tid, cfg, parse_plan()[0])
+    if errs:
+        die("Task card invalid:\n  " + "\n  ".join(errs))
     snap = load_snap(tid)
     cur = walk_tree(cfg)
     fp = fingerprint(diff_tree(snap, cur), cur)
@@ -2337,17 +2620,20 @@ def cmd_review(a):
         for e in errs:
             print("  - " + e)
         sys.exit(1)
-    self_review = bool(ts["model"]) and ts["model"] == a.reviewer
+    self_review = bool(ts["model"]) and _norm_actor(ts["model"]) == _norm_actor(a.reviewer)
     if self_review and cfg["require_distinct_reviewer"]:
         die("Config requires a reviewer different from the implementer (%s)." % ts["model"])
     if self_review:
         print("WARNING: reviewer == implementer (%s). Recorded as self-review (weaker assurance; shown in audit)." % a.reviewer)
-    led.append("review", tid, ts["attempts"], stage=stage, verdict=verdict, fp=fp, start_seq=start_seq, file_sha=fsha, reviewer=a.reviewer, self_review=self_review, items=items)
-    if verdict == "FAIL":
-        ts["failures"] += 1
-        save_state(st)
-        print("REVIEW RECORDED: FAIL (failures this attempt: %d/%d). Fix the code, then osr verify %s and re-review." % (ts["failures"], cfg["max_inner_failures"], tid))
-        sys.exit(1)
+    with LedgerLock():
+        current_st = load_state()
+        current_ts = task_state(current_st, tid)
+        led.append("review", tid, ts["attempts"], stage=stage, verdict=verdict, fp=fp, start_seq=start_seq, file_sha=fsha, reviewer=a.reviewer, self_review=self_review, items=items)
+        if verdict == "FAIL":
+            current_ts["failures"] += 1
+            save_state(current_st)
+            print("REVIEW RECORDED: FAIL (failures this attempt: %d/%d). Fix the code, then osr verify %s and re-review." % (current_ts["failures"], cfg["max_inner_failures"], tid))
+            sys.exit(1)
     print("REVIEW RECORDED: %s PASS" % stage)
     print("NEXT: %s" % next_action())
 
@@ -2469,7 +2755,10 @@ def cmd_done(a):
     tid = a.task
     ts = require_active(st, tid)
     card, errs = validate_card(tid, cfg, parse_plan()[0])
-    gates, fp = gate_status(cfg, st, led, tid, card)
+    if errs:
+        die("Task card invalid:\n  " + "\n  ".join(errs))
+    cur = walk_tree(cfg)
+    gates, fp = gate_status(cfg, st, led, tid, card, cur=cur)
     bad = [(n, m) for n, ok, m in gates if not ok]
     for n, ok, m in gates:
         print("  [%s] %s %s" % ("x" if ok else " ", n, "" if ok else "- " + m))
@@ -2479,7 +2768,7 @@ def cmd_done(a):
     start_entry = led.latest("start", tid, ts["attempts"])
     if not start_entry:
         die("No start record exists for %s attempt %d. Run: osr start %s --model <name>" % (tid, ts["attempts"], tid))
-    completion, fp2 = build_completion(cfg, st, led, tid, ts, card, walk_tree(cfg), start_entry)
+    completion, fp2 = build_completion(cfg, st, led, tid, ts, card, cur, start_entry)
     if fp2 != fp:
         die("The completion delta does not reproduce the verified work fingerprint. Re-run: osr verify %s" % tid)
     with LedgerLock(timeout=0.3):
@@ -2511,18 +2800,22 @@ def cmd_done(a):
 def cmd_triage(a):
     cfg, st, led = ctx()
     tid = a.task
-    ts = task_state(st, tid)
-    if ts["attempts"] < 1 or ts["status"] == "done":
-        die("Task %s has no active attempt to diagnose." % tid)
     if len(a.evidence) < 20 or len(a.change) < 15:
         die("Give concrete --evidence (20+ chars: what you observed) and --change (15+ chars: what will be different next attempt).")
-    ts["triaged_attempt"] = ts["attempts"]
-    ts["failures"] = 0
-    ts["requires"] = {"layer": a.layer, "input_hash": ts["input_hash"], "model": ts["model"], "seq": led.entries()[-1]["seq"] + 1}
-    if a.layer in ("spec", "plan"):
-        ts["blocked"] = "%s fault: %s" % (a.layer, a.evidence[:160])
-    save_state(st)
-    led.append("triage", tid, ts["attempts"], layer=a.layer, evidence=a.evidence, change=a.change)
+    with LedgerLock():
+        current_st = load_state()
+        ts = task_state(current_st, tid)
+        if ts["attempts"] < 1 or ts["status"] == "done":
+            die("Task %s has no active attempt to diagnose." % tid)
+        entries = led.entries()
+        next_seq = (entries[-1]["seq"] + 1) if entries else 1
+        ts["triaged_attempt"] = ts["attempts"]
+        ts["failures"] = 0
+        ts["requires"] = {"layer": a.layer, "input_hash": ts["input_hash"], "model": ts["model"], "seq": next_seq}
+        if a.layer in ("spec", "plan"):
+            ts["blocked"] = "%s fault: %s" % (a.layer, a.evidence[:160])
+        save_state(current_st)
+        led.append("triage", tid, ts["attempts"], layer=a.layer, evidence=a.evidence, change=a.change)
     msg = {
         "spec": "BLOCKED. Ask the human to clarify intent, update PLAN.md, and re-approve. Do not guess.",
         "plan": "BLOCKED. The decomposition is wrong. Propose a re-plan to the human (split or reorder tasks).",
@@ -2538,12 +2831,14 @@ def cmd_triage(a):
 def cmd_unblock(a):
     cfg, st, led = ctx()
     check_approval_secret(cfg, a)
-    ts = task_state(st, a.task)
-    ts["blocked"] = None
-    ts["extra_attempts"] += a.extra_attempts
-    save_state(st)
     by_val = join_arg(a.by)
-    led.append("unblock", a.task, ts["attempts"], by=by_val, note=a.note, extra_attempts=a.extra_attempts)
+    with LedgerLock():
+        current_st = load_state()
+        ts = task_state(current_st, a.task)
+        ts["blocked"] = None
+        ts["extra_attempts"] += a.extra_attempts
+        save_state(current_st)
+        led.append("unblock", a.task, ts["attempts"], by=by_val, note=a.note, extra_attempts=a.extra_attempts)
     print("Unblocked %s by %s." % (a.task, by_val))
 
 
@@ -2553,7 +2848,6 @@ def cmd_waive(a):
     if not flag:
         die("Flag is required (either as positional argument or --flag).")
     a.flag = flag
-    ts = task_state(st, a.task)
     if len(a.reason) < 15:
         die("A waiver needs a real reason (15+ chars).")
     kind = a.flag.split(":")[0]
@@ -2561,32 +2855,35 @@ def cmd_waive(a):
         die("'%s' flags need human approval. Ask the human, then add: --approved-by <name>" % kind)
     if kind in cfg.get("human_only_flags", []) or a.approved_by:
         check_approval_secret(cfg, a)
-    st["waivers"].append({"task": a.task, "flag": a.flag, "reason": a.reason, "approved_by": a.approved_by})
-    save_state(st)
-    led.append("waive", a.task, ts["attempts"], flag=a.flag, reason=a.reason, approved_by=a.approved_by)
+    with LedgerLock():
+        current_st = load_state()
+        ts = task_state(current_st, a.task)
+        current_st["waivers"].append({"task": a.task, "flag": a.flag, "reason": a.reason, "approved_by": a.approved_by})
+        save_state(current_st)
+        led.append("waive", a.task, ts["attempts"], flag=a.flag, reason=a.reason, approved_by=a.approved_by)
     print("Waiver recorded (visible in the final audit).")
 
 
 def cmd_fixture_add(a):
     cfg, st, led = ctx()
-    fp = ROOT / a.path
+    fp, rel_path, perr = resolve_project_path(a.path)
+    if perr:
+        die("Fixture %s." % perr)
     if not fp.is_file():
         die("Fixture file '%s' does not exist." % a.path)
-    try:
-        rel_path = fp.relative_to(ROOT).as_posix()
-    except Exception:
-        rel_path = a.path.replace("\\", "/")
     content = fp.read_bytes()
     h = hashlib.sha256(content).hexdigest()
-    st.setdefault("fixtures", {})
-    st["fixtures"][rel_path] = {
-        "sha256": h,
-        "seam": a.seam,
-        "source": a.source,
-        "date": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-    }
-    save_state(st)
-    led.append("fixture_add", path=rel_path, seam=a.seam, source=a.source, sha256=h)
+    with LedgerLock():
+        current_st = load_state()
+        current_st.setdefault("fixtures", {})
+        current_st["fixtures"][rel_path] = {
+            "sha256": h,
+            "seam": a.seam,
+            "source": a.source,
+            "date": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        save_state(current_st)
+        led.append("fixture_add", path=rel_path, seam=a.seam, source=a.source, sha256=h)
     if JSON_MODE:
         emit_json({"ok": True, "exit_code": 0, "status": "ok", "path": rel_path, "seam": a.seam, "sha256": h}, code=0)
     print("Fixture registered: %s (seam: %s, sha256: %s)" % (rel_path, a.seam, h))
@@ -2608,30 +2905,30 @@ def cmd_fixture_capture(a):
     if not actual_cmd:
         die("Capture command '%s' is not confirmed. Run: osr confirm-commands or define it in .ai/config.json" % requested)
 
+    fp, rel_path, perr = resolve_project_path(a.path)
+    if perr:
+        die("Fixture destination %s." % perr)
+
     code, text, secs, to = run_cmd(actual_cmd, cfg)
     if code != 0 or to:
         die("Fixture capture command failed (exit %s%s):\n%s" % (code, " TIMEOUT" if to else "", text))
 
-    fp = ROOT / a.path
     fp.parent.mkdir(parents=True, exist_ok=True)
     fp.write_text(text, encoding="utf-8")
 
-    try:
-        rel_path = fp.relative_to(ROOT).as_posix()
-    except Exception:
-        rel_path = a.path.replace("\\", "/")
-
     content = fp.read_bytes()
     h = hashlib.sha256(content).hexdigest()
-    st.setdefault("fixtures", {})
-    st["fixtures"][rel_path] = {
-        "sha256": h,
-        "seam": a.seam,
-        "cmd": requested,
-        "date": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-    }
-    save_state(st)
-    led.append("fixture_capture", path=rel_path, seam=a.seam, cmd=requested, sha256=h)
+    with LedgerLock():
+        current_st = load_state()
+        current_st.setdefault("fixtures", {})
+        current_st["fixtures"][rel_path] = {
+            "sha256": h,
+            "seam": a.seam,
+            "cmd": requested,
+            "date": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        save_state(current_st)
+        led.append("fixture_capture", path=rel_path, seam=a.seam, cmd=requested, sha256=h)
     if JSON_MODE:
         emit_json({"ok": True, "exit_code": 0, "status": "ok", "path": rel_path, "seam": a.seam, "cmd": requested, "sha256": h}, code=0)
     print("Fixture captured via '%s' -> %s (seam: %s, sha256: %s)" % (requested, rel_path, a.seam, h))
@@ -2644,9 +2941,11 @@ def cmd_signoff(a):
     if not plan or a.req not in plan:
         die("Unknown requirement %s" % a.req)
     by_val = join_arg(a.by)
-    st["signoffs"][a.req] = {"by": by_val, "note": a.note, "ts": now()}
-    save_state(st)
-    led.append("signoff", None, None, req=a.req, by=by_val, note=a.note)
+    with LedgerLock():
+        current_st = load_state()
+        current_st["signoffs"][a.req] = {"by": by_val, "note": a.note, "ts": now()}
+        save_state(current_st)
+        led.append("signoff", None, None, req=a.req, by=by_val, note=a.note)
     print("%s signed off by %s." % (a.req, by_val))
 
 
@@ -3168,7 +3467,9 @@ def requirement_rows(cfg, st, led, plan, accepted=None, unverified=None):
                     e = led.latest("review", t, attempt, "spec")
                     if e:
                         statuses.append((e["data"].get("items") or {}).get(r, {}))
-                if any(s.get("status") == "PASS" for s in statuses) and v["check"] == "auto":
+                if (len(statuses) == len(tasks)
+                        and all(s.get("status") == "PASS" for s in statuses)
+                        and v["check"] == "auto"):
                     status = "VERIFIED"
                     ev = next(s["evidence"] for s in statuses if s.get("status") == "PASS")
                     test_tags = []
@@ -3194,13 +3495,12 @@ def cmd_coverage(a):
 
 
 def cmd_audit(a):
-    cfg, st, led = ctx()
+    cfg, st, led = ctx(require_chain=False)
     anchor_p = Path(a.anchor).resolve() if getattr(a, "anchor", None) else None
-    if anchor_p is not None or (ROOT / ".osr-anchor").exists():
-        ok, msg = led.verify_chain(anchor_path=anchor_p)
-        if not ok:
-            print("AUDIT: FAIL (ledger integrity check failed: %s)" % msg)
-            sys.exit(1)
+    ok, msg = led.verify_chain(anchor_path=anchor_p)
+    if not ok:
+        print("AUDIT: FAIL (ledger integrity check failed: %s)" % msg)
+        sys.exit(1)
     plan, errs = parse_plan()
     if errs:
         die("Plan invalid:\n  " + "\n  ".join(errs))
@@ -3242,7 +3542,17 @@ def cmd_audit(a):
     if st["waivers"]:
         lines += ["", "## Waivers (decisions to bypass a flag)"]
         lines += ["- %s %s: %s (approved by %s)" % (w["task"], w["flag"], w["reason"], w["approved_by"] or "AI only") for w in st["waivers"]]
-    selfrev = [e for e in led.entries() if e["type"] == "review" and e["data"].get("self_review")]
+    all_entries = led.entries()
+    active_ids = set(ids)
+    latest_reset = {}
+    for e in all_entries:
+        if e.get("type") == "reset" and e.get("task"):
+            latest_reset[e["task"]] = max(latest_reset.get(e["task"], 0), e["seq"])
+    selfrev = [
+        e for e in all_entries
+        if e["type"] == "review" and e["data"].get("self_review")
+        and e.get("task") in active_ids and e["seq"] > latest_reset.get(e.get("task"), 0)
+    ]
     if selfrev:
         lines += ["", "## Self-reviewed (implementer == reviewer)", ", ".join(sorted({e["task"] for e in selfrev}))]
     unchecked = set()
@@ -3256,7 +3566,14 @@ def cmd_audit(a):
     for t in ids:
         c = parse_card(t)
         if c.get("fixtures"):
-            conf_entries = [e for e in led.entries() if e.get("task") == t and e.get("type") == "verify" and e.get("data", {}).get("ok")]
+            cur_attempt = task_state(st, t)["attempts"]
+            conf_entries = [
+                e for e in all_entries
+                if e.get("task") == t and e.get("type") == "verify"
+                and e.get("data", {}).get("ok")
+                and e["seq"] > latest_reset.get(t, 0)
+                and (cur_attempt == 0 or e.get("attempt") == cur_attempt)
+            ]
             has_conf = False
             for ve in conf_entries:
                 for res in ve.get("data", {}).get("results", []):
@@ -3357,9 +3674,13 @@ def cmd_review_pack(a):
     diff_map = diff_tree(snap, cur)
 
     diff_lines = []
-    res = subprocess.run(["git", "diff"], capture_output=True, text=True, cwd=str(ROOT))
-    if res.returncode == 0 and res.stdout.strip():
-        diff_lines.append(res.stdout.strip())
+    mod_paths = sorted(p_str for p_str, st_code in diff_map.items() if st_code == "M")
+    git_diff_out = ""
+    if mod_paths:
+        res = subprocess.run(["git", "diff", "--"] + mod_paths, capture_output=True, text=True, cwd=str(ROOT))
+        if res.returncode == 0 and res.stdout.strip():
+            git_diff_out = res.stdout.strip()
+            diff_lines.append(git_diff_out)
 
     for path_str, status in sorted(diff_map.items()):
         p = ROOT / path_str
@@ -3371,10 +3692,14 @@ def cmd_review_pack(a):
                 diff_lines.append(f"diff --git a/{path_str} b/{path_str} (new file)")
         elif status == "D":
             diff_lines.append(f"diff --git a/{path_str} b/{path_str}\ndeleted file mode 100644\n--- a/{path_str}\n+++ /dev/null")
-        elif status == "M" and (res.returncode != 0 or not res.stdout.strip()) and p.exists():
+        elif status == "M" and not git_diff_out and p.exists():
             try:
                 content = p.read_text(encoding="utf-8", errors="replace")
-                diff_lines.append(f"diff --git a/{path_str} b/{path_str}\n" + content)
+                diff_lines.append(
+                    f"diff --git a/{path_str} b/{path_str}\n"
+                    f"--- a/{path_str} (snapshot hash only; baseline text unavailable)\n"
+                    f"+++ b/{path_str}\n" + "\n".join("+" + l for l in content.splitlines())
+                )
             except Exception:
                 diff_lines.append(f"diff --git a/{path_str} b/{path_str} (modified)")
 
@@ -3383,7 +3708,7 @@ def cmd_review_pack(a):
     req_lines = []
     for r in card.get("requirements", []):
         rinfo = plan.get(r, {})
-        req_lines.append(f"- **{r}**: {rinfo.get('title', '')}")
+        req_lines.append(f"- **{r}**: {rinfo.get('text', rinfo.get('title', ''))}")
         for ac in rinfo.get("ac", []):
             req_lines.append(f"  - AC: {ac}")
 
@@ -3414,8 +3739,8 @@ def cmd_review_pack(a):
             sinfo = plan.seams.get(s, {})
             src = sinfo.get("source", "").strip()
             if src:
-                sp = ROOT / src
-                if sp.is_file():
+                sp, _, perr = resolve_project_path(src)
+                if not perr and sp.is_file():
                     content = sp.read_text(encoding="utf-8", errors="replace")
                     seam_sections.append(f"### {s} (`{src}`)\n```\n{content}\n```\n")
 
@@ -3442,7 +3767,9 @@ def cmd_review_pack(a):
     pack_text = "\n".join(pack_sections) + "\n"
 
     if getattr(a, "out", None):
-        out_p = Path(a.out)
+        out_p, _, perr = resolve_project_path(a.out)
+        if perr:
+            die("Review pack output %s." % perr)
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(pack_text, encoding="utf-8")
 
@@ -3467,13 +3794,21 @@ def cmd_quick(a):
         die("Quick verify needs a non-empty command.", code=EXIT_USER_ERR)
     if a.allowed:
         allowed_pats = [pt.strip() for pt in a.allowed.split(",") if pt.strip()]
-        res = subprocess.run(["git", "status", "--porcelain"], capture_output=True, text=True, cwd=str(ROOT))
+        res = subprocess.run(["git", "status", "--porcelain=v1", "-z", "-uall"], capture_output=True, cwd=str(ROOT))
         if res.returncode == 0:
             changed = []
-            for line in res.stdout.splitlines():
-                parts = line.strip().split(maxsplit=1)
-                if len(parts) == 2:
-                    changed.append(parts[1].replace("\\", "/").strip('"\''))
+            tokens = [t.decode("utf-8", "replace") for t in res.stdout.split(b"\0") if t]
+            idx = 0
+            while idx < len(tokens):
+                entry = tokens[idx]
+                idx += 1
+                if len(entry) < 4:
+                    continue
+                xy, path = entry[:2], entry[3:].replace("\\", "/")
+                changed.append(path)
+                if ("R" in xy or "C" in xy) and idx < len(tokens):
+                    changed.append(tokens[idx].replace("\\", "/"))
+                    idx += 1
         else:
             cur = walk_tree(cfg)
             changed = [f for f in cur.keys() if not f.startswith(".ai/")]

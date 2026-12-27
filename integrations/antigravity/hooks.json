@@ -2,11 +2,11 @@
   "osr-enforcement": {
     "PreToolUse": [
       {
-        "matcher": "edit_file|write_file|run_command",
+        "matcher": "edit_file|write_file|run_command|call_mcp_tool",
         "hooks": [
           {
             "type": "command",
-            "command": "python integrations/antigravity/pre_tool.py"
+            "command": "python pre_tool.py"
           }
         ]
       }
@@ -14,7 +14,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "python integrations/antigravity/stop_hook.py"
+        "command": "python stop_hook.py"
       }
     ]
   }

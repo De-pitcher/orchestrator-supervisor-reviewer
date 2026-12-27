@@ -37,7 +37,7 @@ def sha256_file(path):
 
 def is_excluded(rel):
     """rel is a root-relative Path; only its own components are examined (never the absolute prefix)."""
-    if set(rel.parts[:-1]) & EXCLUDE_DIRS:
+    if any(part in EXCLUDE_DIRS or part.endswith(".egg-info") for part in rel.parts[:-1]):
         return True
     return rel.suffix in EXCLUDE_EXTS
 
@@ -123,6 +123,19 @@ def main():
         for rel in extras:
             (target / rel).unlink()
             print("pruned: %s" % rel)
+        for d in SYNC_DIRS:
+            top = target / d
+            if not top.is_dir():
+                continue
+            for p in sorted(top.rglob("*"), reverse=True):
+                if p.is_dir():
+                    rel_dir = p.relative_to(target)
+                    if any(part in EXCLUDE_DIRS or part.endswith(".egg-info") for part in rel_dir.parts):
+                        continue
+                    try:
+                        p.rmdir()
+                    except OSError:
+                        pass
     elif extras:
         for rel in extras:
             print("kept extra (use --prune to delete): %s" % rel)
