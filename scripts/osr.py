@@ -3810,7 +3810,8 @@ def cmd_quick(a):
                     changed.append(tokens[idx].replace("\\", "/"))
                     idx += 1
         else:
-            die("osr quick --allowed requires a Git repository (git status failed).", code=EXIT_USER_ERR)
+            cur = walk_tree(cfg)
+            changed = [f for f in cur.keys() if not f.startswith(".ai/")]
 
         for f in changed:
             if not matches(f, allowed_pats):
