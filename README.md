@@ -102,7 +102,7 @@ osr audit                     # requirement -> task -> evidence matrix
 
 > [!NOTE]
 > **Quick mode iteration (`osr quick`):**
-> `osr quick` runs exact confirmed command verification and scope checking against changed files without requiring task cards. `quick` deliberately skips static and review gates for rapid developer iteration.
+> `osr quick` runs exact confirmed command verification and scope checking against changed files without requiring task cards. `quick` skips review gates and static analysis deliberately for rapid developer iteration.
 
 At any point, `osr next` prints the single next required action. That is the command to give a model that has lost its place.
 
@@ -116,7 +116,7 @@ At any point, `osr next` prints the single next required action. That is the com
 | `fixture-add <path> --seam <id> --source "<note>"` | register external payload fixture SHA-256 and provenance note |
 | `start`, `check`, `verify`, `review`, `done` | the per-task loop |
 | `review-pack` | compile diff, card, criteria, seams, and upstream excerpts with adversarial directive (no builder logs) |
-| `quick` | rapid static check and test execution on changed files (skips review gates) |
+| `quick` | scope check and confirmed test execution on changed files (skips static and review gates) |
 | `anchor` | externally anchor ledger head to prevent rollback tampering (store `.osr-anchor` outside the repo) |
 | `triage`, `unblock` (human), `reset` (human) | failure handling |
 | `waive` (human-approved for sensitive flags), `signoff` (human) | recorded, visible exceptions and manual approvals |
