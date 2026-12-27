@@ -686,6 +686,111 @@ class P2RemediationsTests(unittest.TestCase):
         self.assertFalse(stale_dir.exists(), f"--prune left empty dir behind: {stale_dir}")
 
 
+class P3RemediationsTests(unittest.TestCase):
+    def setUp(self):
+        self.p = TempProject(prefix="osr-rem-p3-")
+        self.addCleanup(self.p.cleanup)
+
+    def _with_root(self, fn):
+        import scripts.osr as osr_mod
+
+        old = osr_mod.ROOT
+        osr_mod.ROOT = self.p.dir
+        try:
+            return fn(osr_mod)
+        finally:
+            osr_mod.ROOT = old
+
+    def test_r48_ledger_entries_cached_until_file_changes(self):
+        from unittest.mock import patch
+
+        def check(osr_mod):
+            self.p.osr("init")
+            led = osr_mod.Ledger()
+            # First call parses once; second unchanged call must hit cache (not re-read)
+            e1 = led.entries()
+            with patch.object(osr_mod.Path, "read_text", side_effect=AssertionError("should use cache")):
+                e2 = led.entries()
+            self.assertEqual(e1, e2)
+            # Appending must invalidate cache and include the new entry
+            led.append("note", msg="fresh")
+            e3 = led.entries()
+            self.assertEqual(len(e3), len(e1) + 1)
+
+        self._with_root(check)
+
+    def test_r49_cmd_done_walks_tree_once(self):
+        from unittest.mock import patch
+
+        def check(osr_mod):
+            p = self.p
+            p.setup_ready()
+            self.assertEqual(p.osr("start", "T1", "--model", "m1")[0], 0)
+            p.write("src/calc.py", "def add(a, b): return a + b\n")
+            self.assertEqual(p.osr("verify", "T1")[0], 0)
+            p.write(".ai/reviews/T1.spec.md", 'R1: PASS @ src/calc.py:1 "def add(a, b): return a + b"\n\nVERDICT: PASS\n')
+            self.assertEqual(p.osr("review", "T1", "spec", "--reviewer", "r1")[0], 0)
+            q = (
+                "C1: PASS - checked add function and imports in calc.py\n"
+                "C2: PASS - simple integer addition has no extra branches\n"
+                "C3: NA - pure function with no IO or external inputs\n"
+                "C4: PASS - no placeholders or stubs in src/calc.py\n"
+                "C5: PASS - no existing callers modified by this change\n"
+                "C6: PASS - baseline test passes in recorded verify run\n"
+                "C7: PASS - matches minimal module style in fixture\n"
+                "C8: PASS - only src/calc.py inside allowed_files changed\n\n"
+                "BREAK_ATTEMPTS:\n"
+                "- Pass None as first operand to confirm TypeError surfaces cleanly\n"
+                "- Pass large integers to confirm Python arbitrary precision holds\n"
+                "- Pass strings to confirm concatenation behavior is explicit\n\n"
+                "VERDICT: PASS\n"
+            )
+            p.write(".ai/reviews/T1.quality.md", q)
+            self.assertEqual(p.osr("review", "T1", "quality", "--reviewer", "r1")[0], 0)
+
+            class Args:
+                task = "T1"
+
+            with patch.object(osr_mod, "walk_tree", wraps=osr_mod.walk_tree) as spy:
+                osr_mod.cmd_done(Args())
+                self.assertEqual(spy.call_count, 1, f"cmd_done walked tree {spy.call_count} times")
+
+        self._with_root(check)
+
+    def test_r50_pre_commit_loads_default_ignore_from_osr(self):
+        import importlib.util
+
+        pc_path = ROOT_DIR / "integrations" / "git" / "pre_commit.py"
+        spec = importlib.util.spec_from_file_location("pre_commit_mod", str(pc_path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        # Missing config.json -> loads DEFAULT_CFG["ignore"] from scripts/osr.py dynamically
+        self.assertTrue(hasattr(mod, "load_default_ignore"), "pre_commit must define load_default_ignore()")
+        import scripts.osr as osr_mod
+
+        self.assertEqual(mod.load_default_ignore(ROOT_DIR), osr_mod.DEFAULT_CFG["ignore"])
+
+    def test_r51_pre_commit_resolves_repo_root_from_subdirectory(self):
+        import importlib.util
+
+        pc_path = ROOT_DIR / "integrations" / "git" / "pre_commit.py"
+        spec = importlib.util.spec_from_file_location("pre_commit_mod2", str(pc_path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        p = self.p
+        p.setup_ready()
+        sub = p.dir / "src"
+        sub.mkdir(exist_ok=True)
+        subprocess.run(["git", "init"], cwd=str(p.dir), capture_output=True, check=True)
+        # Running pre_commit.py from src/ must detect the initialized .ai/ at repo root and fail (incomplete T1)
+        proc = subprocess.run([sys.executable, str(pc_path)], cwd=str(sub), capture_output=True, text=True, check=False)
+        self.assertNotEqual(proc.returncode, 0, f"pre_commit.py passed from subdir of incomplete repo: {proc.stdout} {proc.stderr}")
+
+    def test_r52_ci_matrix_includes_python_313(self):
+        wf = (ROOT_DIR / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
+        self.assertIn('"3.13"', wf)
+
+
 if __name__ == "__main__":
     unittest.main()
 

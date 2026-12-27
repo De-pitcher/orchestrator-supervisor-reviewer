@@ -486,11 +486,20 @@ def task_state(st, tid):
 class Ledger:
     def __init__(self):
         self.path = ai("ledger.jsonl")
+        self._cache_key = None
+        self._cache_entries = None
 
     def entries(self):
         if not self.path.exists():
+            self._cache_key = None
+            self._cache_entries = None
             return []
-        return [json.loads(l) for l in self.path.read_text(encoding="utf-8").splitlines() if l.strip()]
+        st = self.path.stat()
+        key = (st.st_mtime_ns, st.st_size)
+        if self._cache_key != key or self._cache_entries is None:
+            self._cache_entries = [json.loads(l) for l in self.path.read_text(encoding="utf-8").splitlines() if l.strip()]
+            self._cache_key = key
+        return list(self._cache_entries)
 
     def verify_chain(self, anchor_path=None):
         prev = ZERO
@@ -537,6 +546,8 @@ class Ledger:
             body["hash"] = sha_text(prev + json.dumps(body, sort_keys=True))
             with open(self.path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(body) + "\n")
+            self._cache_key = None
+            self._cache_entries = None
             return body
 
     def latest(self, typ, task=None, attempt=None, stage=None):
@@ -2746,7 +2757,8 @@ def cmd_done(a):
     card, errs = validate_card(tid, cfg, parse_plan()[0])
     if errs:
         die("Task card invalid:\n  " + "\n  ".join(errs))
-    gates, fp = gate_status(cfg, st, led, tid, card)
+    cur = walk_tree(cfg)
+    gates, fp = gate_status(cfg, st, led, tid, card, cur=cur)
     bad = [(n, m) for n, ok, m in gates if not ok]
     for n, ok, m in gates:
         print("  [%s] %s %s" % ("x" if ok else " ", n, "" if ok else "- " + m))
@@ -2756,7 +2768,7 @@ def cmd_done(a):
     start_entry = led.latest("start", tid, ts["attempts"])
     if not start_entry:
         die("No start record exists for %s attempt %d. Run: osr start %s --model <name>" % (tid, ts["attempts"], tid))
-    completion, fp2 = build_completion(cfg, st, led, tid, ts, card, walk_tree(cfg), start_entry)
+    completion, fp2 = build_completion(cfg, st, led, tid, ts, card, cur, start_entry)
     if fp2 != fp:
         die("The completion delta does not reproduce the verified work fingerprint. Re-run: osr verify %s" % tid)
     with LedgerLock(timeout=0.3):
