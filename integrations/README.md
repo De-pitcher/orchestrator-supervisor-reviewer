@@ -16,7 +16,7 @@ Enforces the gates below for the tool-call shapes configured in the Antigravity 
   - Inspects task state and, when it considers the workflow incomplete, calls `osr next` and returns `decision: continue`, `terminationBehavior: force_continue` and actionable instructions. This requests continuation in the configured harness; it is not an independent acceptance audit or an OS enforcement boundary.
 
 ### Installation in Antigravity
-Copy or symlink `integrations/antigravity/hooks.json` into your workspace `.agents/` directory or global configuration `~/.gemini/config/`.
+Antigravity runs hook commands with the working directory set to the directory containing `hooks.json`. Either copy `hooks.json`, `pre_tool.py`, and `stop_hook.py` together into your workspace `.agents/` directory or `~/.gemini/config/`, or copy `hooks.json` alone and update the `command` paths to point to the absolute locations of `pre_tool.py` and `stop_hook.py`.
 
 ---
 

@@ -13,7 +13,13 @@
   "human_only_flags": [
     "tests-weakened",
     "skips-added",
-    "secret"
+    "secret",
+    "unanchored-mock",
+    "placeholder",
+    "shrink",
+    "deleted",
+    "tautological-assertion",
+    "checker-failed"
   ],
   "env_smoke": [
     "build",

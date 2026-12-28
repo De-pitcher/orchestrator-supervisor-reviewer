@@ -17,6 +17,7 @@ UNVERIFIED until integration/CI exercises it.
 """
 from __future__ import annotations
 
+import ast
 import fnmatch
 import json
 import os
@@ -176,15 +177,39 @@ def audit_workflow(root, tool_command):
     )
 
 
+def load_default_ignore(root):
+    """Read DEFAULT_CFG['ignore'] from scripts/osr.py without importing it."""
+    candidates = [root / "scripts" / "osr.py"]
+    helper = Path(__file__).resolve()
+    if len(helper.parents) >= 3:
+        candidates.append(helper.parents[2] / "scripts" / "osr.py")
+    for osr_py in candidates:
+        if not osr_py.is_file():
+            continue
+        try:
+            tree = ast.parse(osr_py.read_text(encoding="utf-8"), filename=str(osr_py))
+            for node in tree.body:
+                if isinstance(node, ast.Assign):
+                    for target in node.targets:
+                        if isinstance(target, ast.Name) and target.id == "DEFAULT_CFG":
+                            cfg = ast.literal_eval(node.value)
+                            ign = cfg.get("ignore") if isinstance(cfg, dict) else None
+                            if isinstance(ign, list) and all(isinstance(p, str) for p in ign):
+                                return list(ign)
+        except (OSError, SyntaxError, ValueError):
+            continue
+    return list(DEFAULT_IGNORE)
+
+
 def load_ignore_policy(root):
     cfg_path = root / GOVERNANCE_ROOT / "config.json"
     try:
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return list(DEFAULT_IGNORE)
+        return load_default_ignore(root)
     patterns = cfg.get("ignore") if isinstance(cfg, dict) else None
     if not isinstance(patterns, list) or not all(isinstance(p, str) for p in patterns):
-        return list(DEFAULT_IGNORE)
+        return load_default_ignore(root)
     return patterns
 
 
@@ -515,8 +540,27 @@ def verify_complete_index(root):
             fail("required governance file %s is missing from the proposed index." % rel)
 
 
+def resolve_repo_root():
+    cwd = Path.cwd()
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=str(cwd),
+            capture_output=True,
+            env=git_env(),
+            timeout=30,
+        )
+        if proc.returncode == 0:
+            top = decode(proc.stdout).strip()
+            if top:
+                return Path(top).resolve()
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        pass
+    return cwd
+
+
 def main():
-    root = Path.cwd()
+    root = resolve_repo_root()
     workflow = root / GOVERNANCE_ROOT
     if not workflow.is_dir():
         # A repository with no OSR workflow is permitted, whether or not some
