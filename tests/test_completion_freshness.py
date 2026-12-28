@@ -300,12 +300,12 @@ class _FreshnessProjectCase(unittest.TestCase):
     def audit(self):
         return self.call(osr.cmd_audit, argparse.Namespace(anchor=None))
 
-    def waive(self, tid, flag, reason):
+    def waive(self, tid, flag, reason, approved_by=None):
         return self.call(
             osr.cmd_waive,
             argparse.Namespace(
                 task=tid, flag=flag, flag_pos=None, reason=reason,
-                approved_by=None, secret=None,
+                approved_by=[approved_by] if approved_by else None, secret=None,
             ),
         )
 
@@ -902,6 +902,7 @@ class TestLegitimateEvolution(_FreshnessProjectCase):
         code, out = self.waive(
             "T2", "deleted:b.py",
             "b.py is intentionally replaced by c.py for this task",
+            approved_by="human",
         )
         self.assertEqual(code, 0, "deletion waiver failed: %s" % out)
         code, out = self.start("T2")

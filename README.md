@@ -153,7 +153,7 @@ When testing against cross-boundary interfaces:
 ### Conditional Kinds & Negative Tests
 
 - **Card `kind:`**: When a card declares `kind: realtime`, `assets/quality-review.md` strictly requires the `## Realtime Appendix` covering teardown close codes, backpressure buffer limits, drain race windows, and time drift accounting.
-- **Negative Tests**: Seam cards require `negative_tests:` listing named failure tests for malformed or missing upstream fields. `verify` and `done` check that each named test ran in the recorded runner output. Named-evidence checks require a supported output form; the verbose-unittest docstring limitation below is conservative (a genuinely passing test in an unsupported shape is reported as missing, not accepted).
+- **Negative Tests**: Seam cards are expected to declare `negative_tests:` listing named failure tests for malformed or missing upstream fields (`task-check` warns if a seam card omits `negative_tests:`, and fails if `negative_tests:` is provided with fewer entries than declared `seams:`). `verify` and `done` check that each named test ran in the recorded runner output. Named-evidence checks require a supported output form; the verbose-unittest docstring limitation below is conservative (a genuinely passing test in an unsupported shape is reported as missing, not accepted).
 
 ### Not yet: residual limitations (not full guarantees)
 
