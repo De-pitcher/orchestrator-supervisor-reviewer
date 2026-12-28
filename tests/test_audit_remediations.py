@@ -790,6 +790,176 @@ class P3RemediationsTests(unittest.TestCase):
         wf = (ROOT_DIR / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
         self.assertIn('"3.13"', wf)
 
+    def test_r24_default_human_only_flags_hardened(self):
+        import scripts.osr as osr_mod
+
+        required = {
+            "tests-weakened",
+            "skips-added",
+            "secret",
+            "unanchored-mock",
+            "placeholder",
+            "shrink",
+            "deleted",
+            "tautological-assertion",
+            "checker-failed",
+        }
+        actual = set(osr_mod.DEFAULT_CFG["human_only_flags"])
+        missing = sorted(required - actual)
+        self.assertEqual(missing, [], f"DEFAULT_CFG['human_only_flags'] missing: {missing}")
+
+    def test_r25_repo_config_human_only_flags_hardened(self):
+        cfg = json.loads((ROOT_DIR / ".ai" / "config.json").read_text(encoding="utf-8"))
+        required = {
+            "tests-weakened",
+            "skips-added",
+            "secret",
+            "unanchored-mock",
+            "placeholder",
+            "shrink",
+            "deleted",
+            "tautological-assertion",
+            "checker-failed",
+        }
+        actual = set(cfg["human_only_flags"])
+        missing = sorted(required - actual)
+        self.assertEqual(missing, [], f".ai/config.json human_only_flags missing: {missing}")
+
+    def test_r21_cmd_reset_uses_ledger_lock(self):
+        import inspect
+        import scripts.osr as osr_mod
+
+        src = inspect.getsource(osr_mod.cmd_reset)
+        self.assertIn("LedgerLock", src, "cmd_reset must guard state+ledger mutation with LedgerLock")
+        self.assertIn("load_state()", src, "cmd_reset must reload state inside LedgerLock")
+
+    def test_r22_cmd_approve_and_cmd_done_rollback_state_on_ledger_failure(self):
+        import argparse
+        from unittest import mock
+
+        def check_approve(osr_mod):
+            self.p.osr("init")
+            self.p.write("src/a.py", "X = 1\n")
+            self.p.write(
+                ".ai/PLAN.md",
+                "# Plan: T\n## Goal\nTest\n## Non-goals\nNone\n## Requirements\n"
+                "- R1: Do thing\n  - AC: returns expected integer value 1\n  - Check: auto\n"
+                "## Assumptions\n- [x] ok\n## Open questions\n",
+            )
+            cfg = osr_mod.load_cfg()
+            py = sys.executable
+            cfg["commands"] = {"test": {"cmd": f'"{py}" -m unittest discover -s tests -t . -q', "verified": False}}
+            osr_mod.save_cfg(cfg)
+            code, out = self.p.osr("confirm-commands")
+            self.assertEqual(code, 0, out)
+            state_path = osr_mod.ai("state.json")
+            before = state_path.read_text(encoding="utf-8")
+            with mock.patch.object(osr_mod.Ledger, "append", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    osr_mod.cmd_approve(argparse.Namespace(by=["human"], secret=None))
+            after = state_path.read_text(encoding="utf-8")
+            self.assertEqual(after, before, "cmd_approve must roll back state.json when ledger.append raises")
+
+        def check_done(osr_mod):
+            self.p.setup_ready()
+            code, out = self.p.osr("start", "T1", "--model", "gemini-flash")
+            self.assertEqual(code, 0, out)
+            self.p.write("src/calc.py", "def add(a, b):\n    return a + b\n")
+            self.p.write(
+                "tests/test_calc.py",
+                "import unittest\nfrom src.calc import add\n\n"
+                "class CalcTest(unittest.TestCase):\n"
+                "    def test_add(self):\n"
+                "        self.assertEqual(add(1, 2), 3)\n",
+            )
+            code, out = self.p.osr("verify", "T1")
+            self.assertEqual(code, 0, out)
+            self.p.write(
+                ".ai/reviews/T1.spec.md",
+                'R1: PASS @ src/calc.py:2 "return a + b"\n\nVERDICT: PASS\n',
+            )
+            self.p.write(
+                ".ai/reviews/T1.quality.md",
+                "C1: PASS - minimal change scoped cleanly to add helper\n"
+                "C2: PASS - stayed strictly within allowed_files list\n"
+                "C3: PASS - explicit behavior with no hidden fallbacks\n"
+                "C4: PASS - no placeholders, stubs, or leftover dead code\n"
+                "C5: PASS - tests real behavior with concrete assertion\n"
+                "C6: PASS - clean cohesive implementation without hacks\n"
+                "C7: PASS - no unintended side effects or global mutations\n"
+                "C8: NA - pure synchronous math helper with no I/O paths\n\n"
+                "BREAK_ATTEMPTS:\n"
+                "- Passing non-numeric strings would raise TypeError on addition\n"
+                "- Passing None for either operand would fail at runtime with TypeError\n"
+                "- Mutating external state is impossible because the function is pure\n\n"
+                "VERDICT: PASS\n",
+            )
+            code, out = self.p.osr("review", "T1", "spec", "--reviewer", "gemini-pro")
+            self.assertEqual(code, 0, out)
+            code, out = self.p.osr("review", "T1", "quality", "--reviewer", "gemini-pro")
+            self.assertEqual(code, 0, out)
+            state_path = osr_mod.ai("state.json")
+            before = state_path.read_text(encoding="utf-8")
+            with mock.patch.object(osr_mod.Ledger, "append", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    osr_mod.cmd_done(argparse.Namespace(task="T1"))
+            after = state_path.read_text(encoding="utf-8")
+            self.assertEqual(after, before, "cmd_done must roll back state.json when ledger.append raises")
+
+        self._with_root(check_approve)
+        p2 = TempProject(prefix="osr-rem-r22-")
+        self.addCleanup(p2.cleanup)
+        orig_p = self.p
+        self.p = p2
+        try:
+            self._with_root(check_done)
+        finally:
+            self.p = orig_p
+
+    def test_r35_task_check_warns_when_seam_card_has_no_negative_tests(self):
+        p = self.p
+        p.setup_ready()
+        py = sys.executable
+        p.write("svc/api.py", "def get_user(): return {'id': 1}\n")
+        p.write(
+            ".ai/PLAN.md",
+            "# Plan: S\n## Goal\nSeam\n## Non-goals\nNone\n## Seams\n"
+            "| ID | Consumer | Provider | Authoritative Source | How checked |\n"
+            "| --- | --- | --- | --- | --- |\n"
+            "| user_api | src/calc.py | svc | svc/api.py | test |\n"
+            "## Requirements\n- R1: Use api\n  - AC: calls api and validates user payload\n  - Check: auto\n"
+            "## Assumptions\n- [x] ok\n## Open questions\n",
+        )
+        p.write(
+            ".ai/tasks/T1.md",
+            f"id: T1\nrequirements: R1\nseams: user_api\n"
+            f"allowed_files: src/calc.py\ncontext_files: svc/api.py\n"
+            f"verify: \"{py}\" -m unittest discover -s tests -t . -q\n\n"
+            "## Goal\nCall user api.\n\n## Constraints\nStay in scope.\n\n"
+            "## Do Not\nDo not modify svc/api.py.\n\n## Definition Of Done\nTests pass.\n",
+        )
+        code, out = p.osr("task-check", "T1")
+        self.assertEqual(code, 0, out)
+        self.assertIn("TASK WARNING", out)
+        self.assertIn("negative_tests", out)
+
+    def test_r53_eval_suite_benchmark_moved_out_of_test_osr(self):
+        self.assertTrue((ROOT_DIR / "tests" / "test_eval_suite.py").exists(), "tests/test_eval_suite.py must exist")
+        test_osr_src = (ROOT_DIR / "tests" / "test_osr.py").read_text(encoding="utf-8")
+        self.assertNotIn("def test_adversarial_eval_suite_benchmarks_catch_rate", test_osr_src)
+        self.assertNotIn("self.benchmark_report()", test_osr_src)
+
+    def test_macos_ci_matrix_trimmed_to_38_and_313(self):
+        import re
+
+        wf = (ROOT_DIR / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
+        for py in ("3.9", "3.10", "3.11", "3.12"):
+            self.assertRegex(
+                wf,
+                rf"(?ms)-\s*os:\s*macos-latest\s*\n\s*python:\s*\"{re.escape(py)}\"",
+                f"Expected macos-latest Python {py} to be excluded in .github/workflows/test.yml",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

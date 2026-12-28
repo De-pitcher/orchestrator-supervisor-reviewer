@@ -54,7 +54,17 @@ DEFAULT_CFG = {
     "require_distinct_reviewer": False,
     "allow_no_commands": False,
     "allow_broad_scope": False,
-    "human_only_flags": ["tests-weakened", "skips-added", "secret", "unanchored-mock"],
+    "human_only_flags": [
+        "tests-weakened",
+        "skips-added",
+        "secret",
+        "unanchored-mock",
+        "placeholder",
+        "shrink",
+        "deleted",
+        "tautological-assertion",
+        "checker-failed",
+    ],
     "env_smoke": ["build", "typecheck", "lint"],
     "ignore": [
         ".git", ".ai", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache",
@@ -2205,15 +2215,24 @@ def cmd_approve(a):
             "manifest": baseline,
             "manifest_sha": baseline_sha,
         }
+        prev_state = ai("state.json").read_text(encoding="utf-8") if ai("state.json").exists() else None
         current_st["plan_hash"] = h
         current_st["config_hash"] = cfg_h
         current_st["freshness"] = fresh
         save_state(current_st)
-        body = led.append(
-            "plan_approved", by=by_val, plan_hash=h, config_hash=cfg_h,
-            approval_epoch=epoch, plan_raw_sha=plan_raw, ignore_sha=ignore,
-            manifest_sha=baseline_sha,
-        )
+        try:
+            body = led.append(
+                "plan_approved", by=by_val, plan_hash=h, config_hash=cfg_h,
+                approval_epoch=epoch, plan_raw_sha=plan_raw, ignore_sha=ignore,
+                manifest_sha=baseline_sha,
+            )
+        except Exception:
+            if prev_state is not None:
+                try:
+                    atomic_write_text(ai("state.json"), prev_state)
+                except OSError:
+                    pass
+            raise
         if body["seq"] != epoch:
             die("Approval ledger sequence changed while the lock was held; re-run approve-plan.", code=EXIT_INTEGRITY)
     print("Plan approved by %s. Any later edit to PLAN.md or config.json voids approval until re-approved." % by_val)
@@ -2231,6 +2250,8 @@ def cmd_task_check(a):
         print("%s: %s" % (t, "OK" if not e else "INVALID"))
         if c and c.get("seams") and c.get("fixtures") and not c.get("conformance"):
             print("  TASK WARNING: %s declares fixtures for seam(s) %s without 'conformance:' commands (audit will report UNVERIFIED)" % (t, ", ".join(c.get("seams", []))))
+        if c and c.get("seams") and not c.get("negative_tests"):
+            print("  TASK WARNING: %s declares seam(s) %s without 'negative_tests:'" % (t, ", ".join(c.get("seams", []))))
     for e in allerrs:
         print("  - " + e)
     if a.all and plan:
@@ -2776,18 +2797,35 @@ def cmd_done(a):
         current_ts = task_state(current_st, tid)
         if current_ts.get("status") != "in_progress" or current_ts.get("attempts") != ts["attempts"]:
             die("Task %s changed while done was waiting. Re-check the current state before completing." % tid)
+        prev_state = ai("state.json").read_text(encoding="utf-8") if ai("state.json").exists() else None
         if completion.get("schema") == COMPLETION_SCHEMA:
             current_ts["completion"] = completion
             current_ts.pop("legacy_closure", None)
             current_ts["status"] = "done"
             save_state(current_st)
-            led.append("done", tid, ts["attempts"], fp=fp, completion=completion)
+            try:
+                led.append("done", tid, ts["attempts"], fp=fp, completion=completion)
+            except Exception:
+                if prev_state is not None:
+                    try:
+                        atomic_write_text(ai("state.json"), prev_state)
+                    except OSError:
+                        pass
+                raise
         else:
             current_ts.pop("completion", None)
             current_ts["legacy_closure"] = completion
             current_ts["status"] = "done"
             save_state(current_st)
-            led.append("done", tid, ts["attempts"], fp=fp, legacy_closure=completion)
+            try:
+                led.append("done", tid, ts["attempts"], fp=fp, legacy_closure=completion)
+            except Exception:
+                if prev_state is not None:
+                    try:
+                        atomic_write_text(ai("state.json"), prev_state)
+                    except OSError:
+                        pass
+                raise
     print("Task %s DONE (attempt %d)." % (tid, ts["attempts"]))
     if completion.get("schema") == COMPLETION_SCHEMA and completion.get("start_base_sha") is None:
         print("NOTE: this completion belongs to a legacy epoch with no baseline; the final audit will report it UNVERIFIED.")
@@ -2950,14 +2988,25 @@ def cmd_signoff(a):
 
 
 def cmd_reset(a):
-    cfg, st, led = ctx()
+    cfg, _st, led = ctx()
     check_approval_secret(cfg, a)
-    st["tasks"][a.task] = task_state({"tasks": {}}, a.task)
-    if snap_path(a.task).exists():
-        snap_path(a.task).unlink()
-    save_state(st)
     by_val = join_arg(a.by)
-    led.append("reset", a.task, None, by=by_val, reason=a.reason)
+    with LedgerLock():
+        current_st = load_state()
+        prev_state = ai("state.json").read_text(encoding="utf-8") if ai("state.json").exists() else None
+        current_st["tasks"][a.task] = task_state({"tasks": {}}, a.task)
+        save_state(current_st)
+        try:
+            led.append("reset", a.task, None, by=by_val, reason=a.reason)
+        except Exception:
+            if prev_state is not None:
+                try:
+                    atomic_write_text(ai("state.json"), prev_state)
+                except OSError:
+                    pass
+            raise
+        if snap_path(a.task).exists():
+            snap_path(a.task).unlink()
     print("Task %s reset (history stays in the ledger)." % a.task)
 
 
