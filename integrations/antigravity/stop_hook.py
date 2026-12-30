@@ -27,8 +27,6 @@ def approve(reason):
     print(json.dumps({
         "decision": "approve",
         "reason": reason,
-        "terminationBehavior": "",
-        "injectSteps": []
     }))
     sys.exit(0)
 
@@ -59,6 +57,10 @@ def main():
 
             if active_incomplete or in_progress:
                 osr_script = root / "scripts" / "osr.py"
+                if not osr_script.exists():
+                    bundled = Path(__file__).resolve().parents[2] / "scripts" / "osr.py"
+                    if bundled.exists():
+                        osr_script = bundled
                 next_act = "run osr next"
                 if osr_script.exists():
                     res = subprocess.run([sys.executable, str(osr_script), "--root", str(root), "next"], capture_output=True, text=True)
@@ -69,12 +71,6 @@ def main():
                 print(json.dumps({
                     "decision": "continue",
                     "reason": f"OSR Gate: workflow is not complete. Next required action: {next_act}",
-                    "terminationBehavior": "force_continue",
-                    "injectSteps": [
-                        {
-                            "ephemeralMessage": f"OSR Gate: workflow is not complete. Next required action: {next_act}"
-                        }
-                    ]
                 }))
                 sys.exit(0)
         except Exception:
