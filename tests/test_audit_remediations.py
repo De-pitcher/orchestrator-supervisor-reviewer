@@ -949,11 +949,12 @@ class P3RemediationsTests(unittest.TestCase):
         self.assertNotIn("def test_adversarial_eval_suite_benchmarks_catch_rate", test_osr_src)
         self.assertNotIn("self.benchmark_report()", test_osr_src)
 
-    def test_macos_ci_matrix_trimmed_to_38_and_313(self):
+    def test_macos_ci_matrix_trimmed_to_313_only_and_push_main_only(self):
         import re
 
         wf = (ROOT_DIR / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
-        for py in ("3.9", "3.10", "3.11", "3.12"):
+        self.assertRegex(wf, r"(?ms)^on:\s*\n\s+push:\s*\n\s+branches:\s*\[main\]\s*$")
+        for py in ("3.8", "3.9", "3.10", "3.11", "3.12"):
             self.assertRegex(
                 wf,
                 rf"(?ms)-\s*os:\s*macos-latest\s*\n\s*python:\s*\"{re.escape(py)}\"",
