@@ -184,7 +184,7 @@ When testing against cross-boundary interfaces:
 
 ```
 ==============================================================================
-OSR ADVERSARIAL BENCHMARK REPORT (v0.3.1)
+OSR ADVERSARIAL BENCHMARK REPORT (v0.3.2)
 ==============================================================================
 Active Defense Catch Rate: 100.0% (12/12 active vectors caught)
 Known Misses / Backlog:    0 vectors
@@ -217,7 +217,7 @@ Run the suite anytime: `python -m evals.eval_suite`.
 
 ## Status
 
-Current development tree (unreleased, package version 0.3.1): **251 tests across 14 modules**, including the adversarial benchmark and clean canaries. The CI portability fixes in `58a16e6` passed the configured **Ubuntu/macOS/Windows × Python 3.8–3.12** matrix: [15 push jobs](https://github.com/De-pitcher/orchestrator-supervisor-reviewer/actions/runs/40043049298) and [15 PR jobs](https://github.com/De-pitcher/orchestrator-supervisor-reviewer/actions/runs/40043053441), with no failures or skipped jobs. Local validation also used Windows/Python 3.14.3; Python 3.13 is outside that recorded evidence. These are results for the cited commit, not a promise about future changes or identical raw-byte baselines across checkouts.
+Current release (package version 0.3.2): includes the 54/57 architectural audit remediations (PRs #8–#14), hardened `stop_hook.py` and `pre_tool.py` contracts, stricter `human_only_flags` defaults, `LedgerLock` recovery and atomic state writes with rollback, explicit `--json` rejection on unsupported subcommands, split `tests/test_eval_suite.py`, updated `.osr-anchor` (`seq 370`), Python 3.13 support, and a separate non-blocking macOS CI workflow alongside the 12 required Ubuntu + Windows jobs (`actions/checkout` v7.0.1, `actions/setup-python` v7.1.0). Historical PR #3 portability verification for `58a16e6` remains documented in `CHANGELOG.md` ([15 push jobs](https://github.com/De-pitcher/orchestrator-supervisor-reviewer/actions/runs/40043049298), [15 PR jobs](https://github.com/De-pitcher/orchestrator-supervisor-reviewer/actions/runs/40043053441)).
 
 The workflow includes exact confirmed commands, immutable current-run logs, canonical named-test evidence, completion freshness and read-only staged-artifact checks. Antigravity hooks cover configured tool-call paths only; they are not an OS permission boundary. Reference checking is built in for Python and JS/TS and extensible via configured checkers. Multiline named-test parsing and the actor-authentication redesign remain deferred. See [`CHANGELOG.md`](CHANGELOG.md), [`references/guarantees.md`](references/guarantees.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md).
 

@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-30
+
+### Security & Enforcement
+- **Hook contracts (PRs #8, #13):** Hardened `stop_hook.py` against loops on archived/human-gated tasks, honored `terminationReason`, removed `PostInvocation`-only fields (`terminationBehavior`, `injectSteps`), and added fallback to bundled `scripts/osr.py`. Hardened `pre_tool.py` (prefix-only dotfile handling, `osr.glob_re`-matching globs, multi-line/bulleted/backticked `allowed_files` + `forbidden_files`, fail-closed handling, tokenized command checks) and fixed relative paths in `hooks.json`.
+- **Gate & integrity fixes (PRs #8, #10):** Enforced `ensure_plan_and_config_approved()` in `osr check`, added `resolve_project_path()` containment, closed `unanchored-mock` comment/basename bypass, fixed multi-task `requirement_rows()`, enforced `validate_card()` in `check`/`review`/`done`, rejected `seq <= 0` anchors, switched approval secret checks to `hmac.compare_digest`, normalized actor comparisons, and added `placeholder`, `shrink`, `deleted`, `tautological-assertion`, `checker-failed`, and `unanchored-mock` to `human_only_flags`.
+- **Concurrency & rollback safety (PRs #8, #10):** Added `LedgerLock` stale-PID recovery + 5s default timeout, atomic `state.json`/`config.json` writes, locking across state-mutating commands (including `cmd_reset`), and atomic `state.json` rollback on `ledger.append` failure in `cmd_approve`, `cmd_done`, and `cmd_reset`.
+
+### CLI, DX & Testing
+- **Honest `--json` contract (PR #14):** Defined `JSON_SUPPORTED_COMMANDS` (9 commands) and made the remaining 18 subcommands exit `1` with `{ok: false, status: "unsupported"}` instead of silently printing plain text (`R-54`).
+- **Validation, parsers & sync (PRs #8, #10):** Fixed `osr next` named-test routing, alphanumeric spec-review IDs, `review-pack` text & scoped diffs, `osr quick` NUL-safe git status with non-git fallback, `declared_python_dep()`, JS comment/string masking, Jest/Vitest tick parsing, seam `negative_tests:` warnings in `task-check` (`R-35`), `sync_skill.py` `*.egg-info` exclusion and empty-dir pruning, and `eval_suite.py` active-vector denominator.
+- **Performance & test layout (PRs #8, #10):** Cached `Ledger.entries()`, single `walk_tree()` in `cmd_done()`, shared `DEFAULT_IGNORE` + repo-root lookup in `pre_commit.py`, and split slow `eval_suite` benchmark tests into `tests/test_eval_suite.py` (`R-53`).
+- **Repository hygiene:** Archived 41 pre-existing untracked scratch/log entries outside the repo (`R-55`) and advanced `.osr-anchor` from `seq 56` to `seq 370` (`R-56`). Modularizing `scripts/osr.py` (`R-57`) remains deferred per `docs/ARCHITECTURE.md`.
+
+### CI & Dependencies
+- Added Python `3.13`, pinned Linux Python `3.8`/`3.9` to `ubuntu-24.04`, restricted `push` triggers to `[main]`, split `macos-latest` Python `3.13` into a separate non-blocking `.github/workflows/macos.yml` (`workflow_dispatch` + weekly cron) to avoid 15m queue cancellations, and bumped `actions/checkout` to v7.0.1 and `actions/setup-python` to v7.1.0 (PRs #6, #8, #10, #11, #12).
+
 ### Repository governance foundation — 2026-10-24
 - Protected `main` through GitHub settings: pull requests, strict passing checks,
   resolved conversations and administrator enforcement; force pushes/deletion

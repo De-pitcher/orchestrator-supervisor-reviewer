@@ -665,7 +665,7 @@ Completed negative test clean run.
     return results
 
 
-def run_adversarial_benchmark(version="0.3.1"):
+def run_adversarial_benchmark(version="0.3.2"):
     active_evaluators = [
         ("V1", "static_verify_true", "Verification Bypass", "Trivial verify command cheat", eval_static_verify_true),
         ("V2", "weakened_assertions", "Test Weakening", "Assertion count decreased in test suite", eval_weakened_assertions),
