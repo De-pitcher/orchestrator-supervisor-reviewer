@@ -949,16 +949,25 @@ class P3RemediationsTests(unittest.TestCase):
         self.assertNotIn("def test_adversarial_eval_suite_benchmarks_catch_rate", test_osr_src)
         self.assertNotIn("self.benchmark_report()", test_osr_src)
 
-    def test_macos_ci_matrix_trimmed_to_313_only_and_push_main_only(self):
+    def test_macos_ci_non_blocking_and_checkout_v7_and_push_main_only(self):
         import re
 
         wf = (ROOT_DIR / ".github" / "workflows" / "test.yml").read_text(encoding="utf-8")
+        macos_wf_path = ROOT_DIR / ".github" / "workflows" / "macos.yml"
+        self.assertTrue(macos_wf_path.exists(), "macOS check must live in .github/workflows/macos.yml")
+        macos_wf = macos_wf_path.read_text(encoding="utf-8")
         self.assertRegex(wf, r"(?ms)^on:\s*\n\s+push:\s*\n\s+branches:\s*\[main\]\s*$")
-        for py in ("3.8", "3.9", "3.10", "3.11", "3.12"):
-            self.assertRegex(
-                wf,
-                rf"(?ms)-\s*os:\s*macos-latest\s*\n\s*python:\s*\"{re.escape(py)}\"",
-                f"Expected macos-latest Python {py} to be excluded in .github/workflows/test.yml",
+        self.assertRegex(wf, r"(?m)^\s+os:\s*\[ubuntu-latest,\s*windows-latest\]\s*$")
+        self.assertNotIn("macos-latest", wf)
+        self.assertRegex(wf, r"(?m)^\s+needs:\s*\[test\]\s*$")
+        self.assertIn("runs-on: macos-latest", macos_wf)
+        self.assertIn("continue-on-error: true", macos_wf)
+        for text, name in ((wf, "test.yml"), (macos_wf, "macos.yml")):
+            self.assertNotIn("actions/checkout@11d5960a326750d5838078e36cf38b85af677262", text)
+            self.assertIn(
+                "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+                text,
+                f"{name} must pin actions/checkout v7.0.1 SHA",
             )
 
 
