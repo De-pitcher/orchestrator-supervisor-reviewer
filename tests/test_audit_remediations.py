@@ -970,6 +970,40 @@ class P3RemediationsTests(unittest.TestCase):
                 f"{name} must pin actions/checkout v7.0.1 SHA",
             )
 
+    def test_r54_json_flag_rejects_unsupported_commands(self):
+        import scripts.osr as osr_mod
+
+        expected_supported = {
+            "start",
+            "verify",
+            "fixture-add",
+            "fixture-capture",
+            "next",
+            "anchor",
+            "ledger-verify",
+            "review-pack",
+            "quick",
+        }
+        self.assertTrue(hasattr(osr_mod, "JSON_SUPPORTED_COMMANDS"), "osr.py must define JSON_SUPPORTED_COMMANDS")
+        self.assertEqual(set(osr_mod.JSON_SUPPORTED_COMMANDS), expected_supported)
+
+        p = self.p
+        p.setup_ready()
+        for cmd in ("status", "plan-check"):
+            code, out = p.osr(cmd, "--json")
+            self.assertEqual(code, 1, f"{cmd} --json must exit 1, got {code}: {out}")
+            data = json.loads(out)
+            self.assertFalse(data.get("ok"), data)
+            self.assertEqual(data.get("exit_code"), 1, data)
+            self.assertEqual(data.get("status"), "unsupported", data)
+            self.assertIn(cmd, data.get("error", ""), data)
+
+        # Supported command continues to emit structured JSON
+        code, out = p.osr("next", "--json")
+        self.assertEqual(code, 0, out)
+        data = json.loads(out)
+        self.assertTrue(data.get("ok"), data)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -273,6 +273,17 @@ def join_arg(val):
 
 
 JSON_MODE = False
+JSON_SUPPORTED_COMMANDS = frozenset({
+    "start",
+    "verify",
+    "fixture-add",
+    "fixture-capture",
+    "next",
+    "anchor",
+    "ledger-verify",
+    "review-pack",
+    "quick",
+})
 
 
 def emit_json(payload, code=0):
@@ -3891,7 +3902,7 @@ def cmd_quick(a):
 def main():
     global ROOT, JSON_MODE
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--json", action="store_true", help="output structured JSON")
+    common.add_argument("--json", action="store_true", help="output structured JSON (supported commands only; others exit 1)")
 
     class CustomParser(argparse.ArgumentParser):
         def error(self, message):
@@ -3993,6 +4004,17 @@ def main():
         ROOT = Path(a.root).resolve()
     if getattr(a, "json", False):
         JSON_MODE = True
+    if JSON_MODE and a.cmd not in JSON_SUPPORTED_COMMANDS:
+        emit_json(
+            {
+                "ok": False,
+                "exit_code": EXIT_USER_ERR,
+                "status": "unsupported",
+                "error": "--json is not supported for '%s'; supported commands: %s"
+                % (a.cmd, ", ".join(sorted(JSON_SUPPORTED_COMMANDS))),
+            },
+            code=EXIT_USER_ERR,
+        )
     a.fn(a)
 
 
