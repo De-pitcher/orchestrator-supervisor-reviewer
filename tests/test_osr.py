@@ -637,7 +637,10 @@ class OsrTests(unittest.TestCase):
         res = subprocess.run([sys.executable, str(stop_script)], input=json.dumps(payload), capture_output=True, text=True, cwd=str(p.dir))
         self.assertEqual(res.returncode, 0)
         data = json.loads(res.stdout)
-        self.assertEqual(data.get("terminationBehavior"), "force_continue")
+        self.assertEqual(data.get("decision"), "continue")
+        self.assertIn("reason", data)
+        self.assertNotIn("terminationBehavior", data)
+        self.assertNotIn("injectSteps", data)
 
     def test_git_pre_commit_hook(self):
         p = self.p

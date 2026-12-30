@@ -119,6 +119,52 @@ class TestStopHookContract(unittest.TestCase):
             })
             self.assertEqual(data["decision"], "approve", f"Human-gated next must approve stop, got: {data}")
 
+    def test_stop_hook_omits_post_invocation_only_fields(self):
+        # R-03: Antigravity Stop contract accepts only decision and reason;
+        # terminationBehavior and injectSteps are PostInvocation-only.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = init_workspace(
+                tmpdir,
+                {"tasks": {"T1": {"status": "in_progress"}}},
+                task_files=("T1.md",),
+            )
+            cont = run_hook({
+                "executionNum": 1,
+                "terminationReason": "NO_TOOL_CALL",
+                "workspacePaths": [str(root)],
+            })
+            self.assertEqual(cont["decision"], "continue")
+            self.assertIn("reason", cont)
+            self.assertNotIn("terminationBehavior", cont)
+            self.assertNotIn("injectSteps", cont)
+
+            appr = run_hook({
+                "executionNum": 1,
+                "terminationReason": "USER_CANCELED",
+                "workspacePaths": [str(root)],
+            })
+            self.assertEqual(appr["decision"], "approve")
+            self.assertIn("reason", appr)
+            self.assertNotIn("terminationBehavior", appr)
+            self.assertNotIn("injectSteps", appr)
+
+    def test_stop_hook_falls_back_to_bundled_osr_py(self):
+        # R-03: Target repos that don't copy scripts/osr.py should still get real osr next guidance.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = init_workspace(
+                tmpdir,
+                {"tasks": {"T1": {"status": "in_progress"}}},
+                task_files=("T1.md",),
+            )
+            (root / ".ai" / "config.json").write_text(json.dumps({"commands": {}}), encoding="utf-8")
+            data = run_hook({
+                "executionNum": 1,
+                "terminationReason": "NO_TOOL_CALL",
+                "workspacePaths": [str(root)],
+            })
+            self.assertEqual(data["decision"], "continue")
+            self.assertIn("osr detect", data["reason"], f"Expected bundled osr.py next output, got: {data}")
+
 
 if __name__ == "__main__":
     unittest.main()
